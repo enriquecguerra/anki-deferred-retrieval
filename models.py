@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 MIN_DELAY_SECS = 1
 MAX_DELAY_SECS = 7 * 24 * 3600  # 7 days
@@ -39,7 +39,10 @@ class EligibilityMask:
 
 @dataclass
 class PresetPolicy:
-    """Local per-preset policy stored in snooze_log.sqlite (never mutates synced DeckConfig)."""
+    """Local policy payload. The desktop UI uses the global policy row.
+
+    Legacy Auto-Snooze fields are retained for existing databases and exports.
+    """
 
     manual_enabled: bool = True
     auto_enabled: bool = False

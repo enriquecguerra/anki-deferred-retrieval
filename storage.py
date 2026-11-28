@@ -3,10 +3,14 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
+import secrets
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -189,6 +193,18 @@ CREATE TABLE IF NOT EXISTS lifecycle_event (
 );
 """
 
+# Independent of cycle status so cancellation, Undo and reconciliation cannot
+# remove the only record needed to restore a parked collection row.
+PARKING_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS queue_parking (
+    lineage_uuid TEXT NOT NULL,
+    card_id INTEGER NOT NULL,
+    original_queue INTEGER NOT NULL CHECK (original_queue BETWEEN 0 AND 3),
+    fingerprint_json TEXT NOT NULL,
+    PRIMARY KEY (lineage_uuid, card_id)
+);
+"""
+
 
 class SnoozeStore:
     """Thread-safe local SQLite sidecar (`snooze_log.sqlite`)."""
@@ -200,50 +216,89 @@ class SnoozeStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(
             str(self.db_path),
+            timeout=0.5,
             isolation_level=None,
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
-        self._init_db()
-        self.lineage_uuid, self.device_id, self.epoch = self._ensure_identity(native_profile_id)
+        try:
+            self._init_db()
+            self.lineage_uuid, self.device_id, self.epoch = self._ensure_identity(native_profile_id)
+        except Exception:
+            self._conn.close()
+            raise
 
     def _init_db(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA foreign_keys = ON;")
             self._conn.execute("PRAGMA journal_mode = WAL;")
-            self._conn.execute("PRAGMA synchronous = NORMAL;")
+            # A parking intent must be durable before writing to the collection.
+            self._conn.execute("PRAGMA synchronous = FULL;")
             version = self._conn.execute("PRAGMA user_version;").fetchone()[0]
-            if version == 0:
+            if version not in (0, 1, SCHEMA_VERSION):
+                raise ValueError(f"Unsupported snooze database version: {version}")
+            if version < SCHEMA_VERSION:
                 self._conn.executescript(
-                    f"BEGIN IMMEDIATE;\n{SCHEMA_SQL}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
+                    f"BEGIN IMMEDIATE;\n{SCHEMA_SQL}\n{PARKING_SCHEMA_SQL}\n"
+                    f"PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
                 )
+
+    def parking_records(self) -> dict[int, tuple[int, tuple[int, ...]]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT card_id, original_queue, fingerprint_json FROM queue_parking WHERE lineage_uuid = ?",
+                (self.lineage_uuid,),
+            )
+            return {row[0]: (row[1], tuple(json.loads(row[2]))) for row in rows}
+
+    def parking_record(self, card_id: int) -> tuple[int, tuple[int, ...]] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT original_queue, fingerprint_json FROM queue_parking WHERE lineage_uuid = ? AND card_id = ?",
+                (self.lineage_uuid, card_id),
+            ).fetchone()
+            return (row[0], tuple(json.loads(row[1]))) if row else None
+
+    def record_parking_intent(self, card_id: int, queue: int, fingerprint: tuple[int, ...]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO queue_parking (lineage_uuid, card_id, original_queue, fingerprint_json) "
+                "VALUES (?, ?, ?, ?)",
+                (self.lineage_uuid, card_id, queue, json.dumps(fingerprint)),
+            )
+
+    def forget_parking(self, card_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM queue_parking WHERE lineage_uuid = ? AND card_id = ?",
+                (self.lineage_uuid, card_id),
+            )
 
     def _ensure_identity(self, native_profile_id: str) -> tuple[str, str, int]:
         # Opaque profile hash so no username/path leaks into the DB
         opaque_profile = hashlib.sha256(native_profile_id.encode("utf-8")).hexdigest()[:24]
         with self._lock:
-            row = self._conn.execute(
-                "SELECT lineage_uuid, device_id, epoch FROM collection_identity "
-                "WHERE native_profile_id = ? ORDER BY created_ts DESC LIMIT 1",
-                (opaque_profile,),
-            ).fetchone()
-            if row:
-                return str(row["lineage_uuid"]), str(row["device_id"]), int(row["epoch"])
-            lineage = str(uuid.uuid4())
-            device = str(uuid.uuid4())
-            ts = now_utc_ms()
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
-                self._conn.execute(
-                    "INSERT INTO collection_identity (lineage_uuid, device_id, native_profile_id, epoch, created_ts) "
-                    "VALUES (?, ?, ?, 1, ?)",
-                    (lineage, device, opaque_profile, ts),
-                )
+                row = self._conn.execute(
+                    "SELECT lineage_uuid, device_id, epoch FROM collection_identity "
+                    "WHERE native_profile_id = ? ORDER BY created_ts DESC LIMIT 1",
+                    (opaque_profile,),
+                ).fetchone()
+                if row:
+                    identity = (str(row["lineage_uuid"]), str(row["device_id"]), int(row["epoch"]))
+                else:
+                    identity = (str(uuid.uuid4()), str(uuid.uuid4()), 1)
+                    self._conn.execute(
+                        "INSERT INTO collection_identity (lineage_uuid, device_id, native_profile_id, epoch, created_ts) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (identity[0], identity[1], opaque_profile, identity[2], now_utc_ms()),
+                    )
                 self._conn.execute("COMMIT;")
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
-            return lineage, device, 1
+            return identity
 
     def close(self) -> None:
         with self._lock:
@@ -420,6 +475,15 @@ class SnoozeStore:
             ).fetchone()
             return self._row_to_active_cycle(row) if row else None
 
+    def get_active_cycle_by_uuid(self, cycle_uuid: str) -> ActiveCycle | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM snooze_cycle WHERE cycle_uuid = ? AND lineage_uuid = ? "
+                "AND epoch = ? AND status = 'active'",
+                (cycle_uuid, self.lineage_uuid, self.epoch),
+            ).fetchone()
+            return self._row_to_active_cycle(row) if row else None
+
     def list_active_cycles(self) -> list[ActiveCycle]:
         with self._lock:
             rows = self._conn.execute(
@@ -555,17 +619,27 @@ class SnoozeStore:
                 self._conn.execute("ROLLBACK;")
                 raise
 
-    def undo_latest_snooze(self, cycle_uuid: str, session_uuid: str | None = None, reason: str = "user_undo") -> bool:
+    def undo_latest_snooze(
+        self,
+        cycle_uuid: str,
+        session_uuid: str | None = None,
+        reason: str = "user_undo",
+        *,
+        expected_event_id: str | None = None,
+    ) -> bool:
         """Hard-delete the latest snooze event for cycle_uuid; remove the cycle completely if none remain."""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 latest = self._conn.execute(
-                    "SELECT event_id FROM snooze_event WHERE cycle_uuid = ? AND undone = 0 "
-                    "ORDER BY sequence_num DESC LIMIT 1",
-                    (cycle_uuid,),
+                    "SELECT se.event_id FROM snooze_event se JOIN snooze_cycle sc USING (cycle_uuid) "
+                    "WHERE se.cycle_uuid = ? AND se.undone = 0 "
+                    "AND sc.lineage_uuid = ? AND sc.epoch = ? AND sc.status = 'active' "
+                    "AND NOT EXISTS (SELECT 1 FROM pending_grade pg WHERE pg.cycle_uuid = sc.cycle_uuid) "
+                    "ORDER BY se.sequence_num DESC LIMIT 1",
+                    (cycle_uuid, self.lineage_uuid, self.epoch),
                 ).fetchone()
-                if not latest:
+                if latest is None or (expected_event_id is not None and latest["event_id"] != expected_event_id):
                     self._conn.execute("ROLLBACK;")
                     return False
                 ev_id = str(latest["event_id"])
@@ -772,58 +846,108 @@ class SnoozeStore:
 
     # --- Exports (consistent SQLite backup, CSV, JSONL) ---
 
+    @contextmanager
+    def _export_target(self, dest: Path):
+        destination = dest.resolve()
+        for database in (self.db_path, self.db_path.parent / "collection.anki2"):
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                protected = Path(f"{database}{suffix}").resolve()
+                if destination == protected or (
+                    dest.exists() and protected.exists() and dest.samefile(protected)
+                ):
+                    raise ValueError("Choose a destination outside the live database files.")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(dir=dest.parent, prefix=".snooze-export-")
+        os.close(fd)
+        temporary = Path(name)
+        try:
+            yield temporary
+            os.replace(temporary, dest)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def export_sqlite_snapshot(self, dest_path: Path) -> Path:
         dest = Path(dest_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock:
-            dst_conn = sqlite3.connect(str(dest))
+        if dest.exists() or any(Path(f"{dest}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+            raise FileExistsError("Choose a new file for the SQLite snapshot.")
+        with self._lock, self._export_target(dest) as temporary:
+            dst_conn = sqlite3.connect(str(temporary))
             try:
-                self._conn.backup(dst_conn)
+                deadline = time.monotonic() + 3
+
+                def check_contention(status: int, _remaining: int, _total: int) -> None:
+                    if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and time.monotonic() >= deadline:
+                        raise TimeoutError("The database stayed busy during snapshot export.")
+
+                self._conn.backup(dst_conn, pages=128, progress=check_contention, sleep=0.05)
+                dst_conn.execute("PRAGMA journal_mode = DELETE")
             finally:
                 dst_conn.close()
         return dest
 
-    def _pseudonymize(self, value: Any, salt: str) -> str:
-        return hashlib.sha256(f"{salt}:{value}".encode("utf-8")).hexdigest()[:16]
+    @staticmethod
+    def _pseudonymize_row(rec: dict[str, Any], salt: str) -> None:
+        fields = {
+            "card_id": "card", "note_id": "note", "device_id": "device",
+            "deck_id": "deck", "original_deck_id": "deck", "study_deck_id": "deck",
+            "preset_id": "preset", "lineage_uuid": "lineage", "cycle_uuid": "cycle",
+            "reviewer_session_uuid": "session", "initial_session_uuid": "session",
+            "revlog_id": "revlog", "baseline_revlog_id": "revlog", "native_revlog_id": "revlog",
+            "presentation_uuid": "presentation", "operation_uuid": "operation",
+            "event_id": "event", "related_snooze_event_id": "event",
+        }
+        for key, namespace in fields.items():
+            if rec.get(key) is not None:
+                value = f"{salt}:{namespace}:{rec[key]}".encode("utf-8")
+                rec[key] = hashlib.sha256(value).hexdigest()[:24]
+        for key in ("native_profile_id", "history_hash", "baseline_card_hash", "close_reason", "reason"):
+            if key in rec:
+                rec[key] = None
 
     def export_jsonl(self, dest_path: Path, pseudonymous: bool = False) -> Path:
         dest = Path(dest_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        salt = self.lineage_uuid
+        salt = secrets.token_hex(32)
         tables = (
             "collection_identity",
             "preset_policy",
             "reviewer_session",
             "snooze_cycle",
             "snooze_event",
+            "pending_grade",
             "lifecycle_event",
         )
-        with self._lock:
-            with dest.open("w", encoding="utf-8", newline="\n") as fh:
-                header = {
-                    "_type": "metadata",
-                    "schema_version": SCHEMA_VERSION,
-                    "app_build": self.app_build,
-                    "exported_ts_utc_ms": now_utc_ms(),
-                    "time_units": "utc_epoch_ms_and_elapsed_ms",
-                    "pseudonymous": pseudonymous,
-                }
-                fh.write(json.dumps(header) + "\n")
-                for tbl in tables:
-                    for row in self._conn.execute(f"SELECT * FROM {tbl}"):
-                        rec = dict(row)
-                        if pseudonymous:
-                            for key in ("card_id", "note_id", "deck_id", "original_deck_id", "device_id"):
-                                if key in rec and rec[key] is not None:
-                                    rec[key] = self._pseudonymize(rec[key], salt)
-                        rec["_table"] = tbl
-                        fh.write(json.dumps(rec) + "\n")
+        with self._lock, self._export_target(dest) as temporary:
+            # One read transaction keeps all tables on the same WAL snapshot,
+            # including when a different connection writes during export.
+            self._conn.execute("BEGIN")
+            try:
+                self._write_jsonl(temporary, tables, pseudonymous, salt)
+            finally:
+                self._conn.execute("ROLLBACK")
         return dest
+
+    def _write_jsonl(self, dest: Path, tables: tuple[str, ...], pseudonymous: bool, salt: str) -> None:
+        with dest.open("w", encoding="utf-8", newline="\n") as fh:
+            header = {
+                "_type": "metadata",
+                "schema_version": SCHEMA_VERSION,
+                "app_build": self.app_build,
+                "exported_ts_utc_ms": now_utc_ms(),
+                "time_units": "utc_epoch_ms_and_elapsed_ms",
+                "pseudonymous": pseudonymous,
+            }
+            fh.write(json.dumps(header) + "\n")
+            for tbl in tables:
+                for row in self._conn.execute(f"SELECT * FROM {tbl}"):
+                    rec = dict(row)
+                    if pseudonymous:
+                        self._pseudonymize_row(rec, salt)
+                    rec["_table"] = tbl
+                    fh.write(json.dumps(rec) + "\n")
 
     def export_csv(self, dest_path: Path, pseudonymous: bool = False) -> Path:
         dest = Path(dest_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        salt = self.lineage_uuid
+        salt = secrets.token_hex(32)
         query = (
             "SELECT sc.cycle_uuid, sc.card_id, sc.note_id, sc.deck_id, sc.preset_id, "
             "sc.card_type_at_snooze, sc.card_queue_at_snooze, sc.initial_snooze_ts, "
@@ -831,21 +955,20 @@ class SnoozeStore:
             "sc.close_reason, sc.has_manual_snooze, sc.has_auto_snooze, sc.snooze_count, "
             "sc.auto_count, sc.restrict_grades, sc.final_grade, sc.revlog_id, "
             "se.event_id, se.sequence_num, se.trigger_type, se.snoozed_at_ts, "
+            "se.scheduled_resume_ts AS event_scheduled_resume_ts, se.policy_version, "
             "se.front_elapsed_ms, se.timeout_ms_if_auto, se.undone "
             "FROM snooze_cycle sc LEFT JOIN snooze_event se ON sc.cycle_uuid = se.cycle_uuid "
             "ORDER BY sc.initial_snooze_ts ASC, se.sequence_num ASC"
         )
-        with self._lock:
-            rows = self._conn.execute(query).fetchall()
-            fieldnames = [d[0] for d in self._conn.execute(query).description]
-            with dest.open("w", encoding="utf-8", newline="") as fh:
+        with self._lock, self._export_target(dest) as temporary:
+            rows = self._conn.execute(query)
+            fieldnames = [d[0] for d in rows.description]
+            with temporary.open("w", encoding="utf-8", newline="") as fh:
                 writer = csv.DictWriter(fh, fieldnames=fieldnames)
                 writer.writeheader()
                 for row in rows:
                     rec = dict(row)
                     if pseudonymous:
-                        for key in ("card_id", "note_id", "deck_id"):
-                            if rec.get(key) is not None:
-                                rec[key] = self._pseudonymize(rec[key], salt)
+                        self._pseudonymize_row(rec, salt)
                     writer.writerow(rec)
         return dest

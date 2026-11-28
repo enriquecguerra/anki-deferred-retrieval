@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Protocol
+from typing import Any, Callable, Iterable
 
 from .models import (
     BuryPolicySnapshot,
@@ -11,18 +11,6 @@ from .models import (
     sibling_bury_stage,
 )
 from .storage import ActiveCycle, SnoozeStore, now_utc_ms
-
-
-class CardSnapshot(Protocol):
-    id: int
-    nid: int
-    type: int
-    queue: int
-    did: int
-    odid: int
-    mod: int
-    reps: int
-    due: int
 
 
 @dataclass
@@ -50,39 +38,28 @@ def check_snooze_eligibility(
     card_queue: int,
     is_filtered: bool,
     trigger_type: str,
-    session_auto_enabled: bool = True,
-    card_auto_overridden: bool = False,
     in_resolve_pass: bool = False,
 ) -> EligibilityResult:
     if is_filtered:
         return EligibilityResult(False, "filtered_or_custom_study")
+    if card_queue not in (0, 1, 2, 3) or card_type not in (0, 1, 2, 3):
+        return EligibilityResult(False, "unsupported_card_state")
 
+    if in_resolve_pass:
+        return EligibilityResult(False, "resolve_pass_active")
     stage = card_stage_from_type_queue(card_type, card_queue)
 
     if trigger_type == "manual":
-        if not policy.manual_enabled:
-            return EligibilityResult(False, "manual_disabled")
         if not policy.manual_eligibility.allows(stage):
             return EligibilityResult(False, f"stage_not_eligible:{stage}")
     elif trigger_type == "auto":
-        if in_resolve_pass:
-            return EligibilityResult(False, "resolve_pass_pauses_auto")
-        if not policy.auto_enabled:
-            return EligibilityResult(False, "auto_disabled")
-        if not session_auto_enabled:
-            return EligibilityResult(False, "session_auto_off")
-        if card_auto_overridden:
-            return EligibilityResult(False, "card_auto_overridden")
-        if not policy.auto_eligibility.allows(stage):
-            return EligibilityResult(False, f"stage_not_eligible:{stage}")
+        return EligibilityResult(False, "auto_disabled")
     else:
         return EligibilityResult(False, "unknown_trigger")
 
     if active_cycle is not None:
         if policy.overall_cap > 0 and active_cycle.snooze_count >= policy.overall_cap:
             return EligibilityResult(False, "overall_cap_reached")
-        if trigger_type == "auto" and policy.auto_cap > 0 and active_cycle.auto_count >= policy.auto_cap:
-            return EligibilityResult(False, "auto_cap_reached")
 
     return EligibilityResult(True, "")
 
@@ -188,7 +165,8 @@ def reconcile_with_collection(store: SnoozeStore, col: Any, session_uuid: str | 
         baseline_rid = int(pg["baseline_revlog_id"]) if pg["baseline_revlog_id"] is not None else 0
         expected_grade = int(pg["expected_grade"])
         rows = col.db.all(
-            "SELECT id, ease, type FROM revlog WHERE cid = ? AND id > ? AND type IN (0, 1, 2, 3) ORDER BY id ASC",
+            "SELECT id, ease, type FROM revlog WHERE cid = ? AND id > ? AND type IN (0, 1, 2, 3) "
+            "ORDER BY id ASC LIMIT 2",
             cid,
             baseline_rid,
         )
@@ -250,16 +228,16 @@ def reconcile_with_collection(store: SnoozeStore, col: Any, session_uuid: str | 
             continue
 
         baseline_rid = cycle.baseline_revlog_id or 0
-        new_revlogs = col.db.all(
-            "SELECT id, ease, ivl FROM revlog WHERE cid = ? AND id > ? AND type IN (0, 1, 2, 3) ORDER BY id ASC",
+        new_revlog = col.db.first(
+            "SELECT id FROM revlog WHERE cid = ? AND id > ? AND type IN (0, 1, 2, 3) ORDER BY id DESC LIMIT 1",
             cycle.card_id,
             baseline_rid,
         )
-        if new_revlogs:
+        if new_revlog:
             store.invalidate_cycle(
                 cycle.cycle_uuid,
                 "invalidated_external_review",
-                f"new_revlog_id={new_revlogs[-1][0]}",
+                f"new_revlog_id={new_revlog[0]}",
                 session_uuid=session_uuid,
             )
             counts["invalidated_external_review"] += 1
@@ -280,12 +258,23 @@ def reconcile_with_collection(store: SnoozeStore, col: Any, session_uuid: str | 
             counts["invalidated_external_review"] += 1
             continue
 
-        # Pure USN/mod churn does NOT invalidate; only reps/type/queue drop or major unattributed change
-        if int(reps) != cycle.reps_at_snooze:
+        # Startup and explicit reconciliation release journal-owned parks first.
+        # Native burial is temporary and does not by itself invalidate a cycle.
+        # Compare stored fields directly for compatibility with v1 digests.
+        queue_changed = int(cqueue) >= 0 and int(cqueue) != cycle.card_queue_at_snooze
+        state_changed = (
+            int(_nid) != cycle.note_id
+            or int(did) != cycle.deck_id
+            or int(ctype) != cycle.card_type_at_snooze
+            or int(reps) != cycle.reps_at_snooze
+            or int(due) != cycle.due_at_snooze
+            or queue_changed
+        )
+        if state_changed:
             store.invalidate_cycle(
                 cycle.cycle_uuid,
                 "invalidated_state_change",
-                f"reps_changed:{cycle.reps_at_snooze}->{reps}",
+                "card_scheduling_state_changed",
                 session_uuid=session_uuid,
             )
             counts["invalidated_state_change"] += 1
@@ -305,8 +294,3 @@ def extract_bury_policy_from_deck_config(deck_config: dict[str, Any] | None) -> 
         bury_interday_learning=bool(deck_config.get("buryInterdayLearning", False)),
     )
 
-
-def get_effective_preset_id(col: Any, card: Any) -> int:
-    deck_id = int(card.odid) if int(getattr(card, "odid", 0)) != 0 else int(card.did)
-    cfg = col.decks.config_dict_for_deck_id(deck_id)
-    return int(cfg.get("id", 1)) if isinstance(cfg, dict) else 1

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import hashlib
 import importlib.util
 import json
 import sqlite3
@@ -7,6 +9,7 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +37,7 @@ def _load_sub(name: str):
 models = _load_sub("models")
 storage = _load_sub("storage")
 engine = _load_sub("engine")
+parking = _load_sub("parking")
 timer_mod = _load_sub("timer")
 
 
@@ -158,9 +162,81 @@ class TestDeferredRetrievalCore(unittest.TestCase):
         self.assertFalse(active.restrict_grades)
         self.assertEqual(active.scheduled_resume_ts, 2000)
 
-        # Undo first snooze -> closes cycle as undone while preserving event rows
+        # Undo first snooze hard-deletes the remaining event and cycle
         self.assertTrue(self.store.undo_latest_snooze(c1, session_uuid=self.session_id))
         self.assertIsNone(self.store.get_active_cycle(101))
+        with closing(sqlite3.connect(self.store.db_path)) as check:
+            self.assertEqual(check.execute("SELECT COUNT(*) FROM snooze_event").fetchone(), (0,))
+            self.assertEqual(check.execute("SELECT COUNT(*) FROM snooze_cycle").fetchone(), (0,))
+            self.assertEqual(check.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_parking_recovery_after_sidecar_reopen(self) -> None:
+        db = _MockDB()
+        self.addCleanup(db.conn.close)
+        db.conn.executescript(
+            "ALTER TABLE cards ADD COLUMN usn INTEGER DEFAULT -1;"
+            "ALTER TABLE cards ADD COLUMN ivl INTEGER DEFAULT 10;"
+            "INSERT INTO cards VALUES (101, 10, 1, 0, 2, 2, 100, 5, 50, -1, 10);"
+            "INSERT INTO cards VALUES (102, 10, 1, 0, 2, -2, 100, 5, 50, -1, 10);"
+        )
+        before = db.first("SELECT * FROM cards WHERE id=101")
+        p = parking.QueueParking(self.store, db)
+        self.assertTrue(p.park(101, 2))
+        self.assertFalse(p.park(102, 2))
+        path = self.store.db_path
+        self.store.close()
+        self.store = storage.SnoozeStore(path, native_profile_id="test_profile")
+        p = parking.QueueParking(self.store, db)
+        original = self.store.parking_records()
+        self.assertEqual(list(original), [101])
+        self.assertTrue(p.release(101, *original[101]))
+        self.assertEqual(self.store.parking_records(), {})
+        self.assertEqual(db.first("SELECT * FROM cards WHERE id=101"), before)
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id=102"), (-2,))
+
+    def test_parking_intent_without_collection_write_is_recoverable(self) -> None:
+        db = _MockDB()
+        self.addCleanup(db.conn.close)
+        db.conn.executescript(
+            "ALTER TABLE cards ADD COLUMN usn INTEGER DEFAULT -1;"
+            "ALTER TABLE cards ADD COLUMN ivl INTEGER DEFAULT 10;"
+            "INSERT INTO cards VALUES (101, 10, 1, 0, 2, 2, 100, 5, 50, -1, 10);"
+        )
+        self.store.record_parking_intent(101, 2, (10, 1, 0, 2, 100, -1, 5, 50, 10))
+        p = parking.QueueParking(self.store, db)
+        self.assertTrue(p.release(101, *self.store.parking_records()[101]))
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id=101"), (2,))
+        self.assertIsNone(self.store.parking_record(101))
+
+    def test_parking_does_not_overwrite_a_changed_buried_row(self) -> None:
+        db = _MockDB()
+        self.addCleanup(db.conn.close)
+        db.conn.executescript(
+            "ALTER TABLE cards ADD COLUMN usn INTEGER DEFAULT -1;"
+            "ALTER TABLE cards ADD COLUMN ivl INTEGER DEFAULT 10;"
+            "INSERT INTO cards VALUES (101, 10, 1, 0, 2, 2, 100, 5, 50, -1, 10);"
+        )
+        p = parking.QueueParking(self.store, db)
+        self.assertTrue(p.park(101, 2))
+        db.conn.execute("UPDATE cards SET mod=101 WHERE id=101")
+        self.assertFalse(p.release(101, *self.store.parking_records()[101]))
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id=101"), (-2,))
+        self.assertIn(101, self.store.parking_records())
+
+    def test_migrate_v1_sidecar(self) -> None:
+        path = self.tmp_dir / "legacy.sqlite"
+        with closing(sqlite3.connect(path)) as legacy, legacy:
+            legacy.executescript(storage.SCHEMA_SQL + "PRAGMA user_version = 1;")
+            legacy.execute(
+                "INSERT INTO collection_identity VALUES ('v1-lineage', 'v1-device', ?, 1, 0)",
+                (hashlib.sha256(b"legacy").hexdigest()[:24],),
+            )
+        migrated = storage.SnoozeStore(path, native_profile_id="legacy")
+        try:
+            self.assertEqual(migrated.lineage_uuid, "v1-lineage")
+            self.assertEqual(migrated.parking_records(), {})
+        finally:
+            migrated.close()
 
     def test_queue_overlay_and_synthetic_sibling_holds(self) -> None:
         # Card 101 (note 10) snoozed until t=5000 with bury_reviews=True
@@ -345,11 +421,28 @@ class TestDeferredRetrievalCore(unittest.TestCase):
         csv_p = self.store.export_csv(self.tmp_dir / "out.csv", pseudonymous=True)
         jsonl_p = self.store.export_jsonl(self.tmp_dir / "out.jsonl", pseudonymous=True)
         self.assertTrue(snap.exists() and snap.stat().st_size > 0)
-        self.assertTrue(csv_p.exists() and "999" not in csv_p.read_text(encoding="utf-8"))
+        with csv_p.open(encoding="utf-8", newline="") as csv_file:
+            exported = next(csv.DictReader(csv_file))
+        self.assertNotEqual(exported["card_id"], "999")
+        self.assertEqual(exported["event_scheduled_resume_ts"], "2000")
+        with closing(sqlite3.connect(snap)) as snapshot:
+            self.assertEqual(snapshot.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(snapshot.execute("SELECT card_id FROM snooze_cycle").fetchone(), (999,))
+        with self.assertRaises(ValueError):
+            self.store.export_csv(self.store.db_path)
+        with self.assertRaises(ValueError):
+            self.store.export_jsonl(Path(f"{self.store.db_path}-wal"))
+        with self.assertRaises(FileExistsError):
+            self.store.export_sqlite_snapshot(self.store.db_path)
         lines = jsonl_p.read_text(encoding="utf-8").strip().splitlines()
         meta = json.loads(lines[0])
         self.assertEqual(meta["_type"], "metadata")
         self.assertEqual(meta["schema_version"], models.SCHEMA_VERSION)
+        records = {r["_table"]: r for r in map(json.loads, lines[1:])}
+        self.assertEqual(records["snooze_event"]["cycle_uuid"], records["snooze_cycle"]["cycle_uuid"])
+        self.assertEqual(records["reviewer_session"]["study_deck_id"], records["snooze_cycle"]["deck_id"])
+        self.assertIsNone(records["collection_identity"]["native_profile_id"])
+        self.assertNotEqual(records["snooze_cycle"]["card_id"], 999)
 
 
 if __name__ == "__main__":
