@@ -784,8 +784,17 @@ class SnoozeController:
         self._last_snooze_undo = (cycle_uuid, event_id, cid, baseline_rid)
         mw.update_undo_actions()
 
-        mins = policy.deferral_delay_secs // 60
-        label = f"{mins}m" if policy.deferral_delay_secs >= 60 else f"{policy.deferral_delay_secs}s"
+        secs = policy.deferral_delay_secs
+        if secs >= 3600 and secs % 3600 == 0:
+            label = f"{secs // 3600}h"
+        elif secs >= 3600:
+            label = f"{secs // 3600}h {(secs % 3600) // 60}m"
+        elif secs >= 60 and secs % 60 == 0:
+            label = f"{secs // 60}m"
+        elif secs >= 60:
+            label = f"{secs // 60}m {secs % 60}s"
+        else:
+            label = f"{secs}s"
         tooltip(f"Snoozed for {label}")
 
         self._arm_next_expiry_wakeup()

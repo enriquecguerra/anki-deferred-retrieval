@@ -6,6 +6,7 @@ from aqt import mw
 from aqt.qt import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -84,10 +85,18 @@ class DeferredRetrievalDialog(QDialog):
         trig_group = QGroupBox("Snooze Timing")
         form = QFormLayout(trig_group)
 
+        delay_row = QHBoxLayout()
         self.spin_delay = QSpinBox()
         self.spin_delay.setRange(MIN_DELAY_SECS, MAX_DELAY_SECS)
-        self.spin_delay.setSuffix(" s")
-        form.addRow("Deferral duration (default 1800s = 30m):", self.spin_delay)
+        self.combo_delay_unit = QComboBox()
+        self.combo_delay_unit.addItem("seconds", 1)
+        self.combo_delay_unit.addItem("minutes", 60)
+        self.combo_delay_unit.addItem("hours", 3600)
+        self.combo_delay_unit.currentIndexChanged.connect(self._on_delay_unit_changed)
+        delay_row.addWidget(self.spin_delay)
+        delay_row.addWidget(self.combo_delay_unit)
+        delay_row.addStretch(1)
+        form.addRow("Deferral duration (default 30 min):", delay_row)
 
         self.spin_overall_cap = QSpinBox()
         self.spin_overall_cap.setRange(0, 999)
@@ -152,10 +161,36 @@ class DeferredRetrievalDialog(QDialog):
 
         self.tabs.addTab(tab, "Settings")
 
+    def _on_delay_unit_changed(self) -> None:
+        mult = int(self.combo_delay_unit.currentData() or 1)
+        min_val = max(1, (MIN_DELAY_SECS + mult - 1) // mult)
+        max_val = max(min_val, MAX_DELAY_SECS // mult)
+        cur = self.spin_delay.value()
+        self.spin_delay.setRange(min_val, max_val)
+        self.spin_delay.setValue(max(min_val, min(max_val, cur)))
+
+    def _set_delay_seconds(self, secs: int) -> None:
+        if secs >= 3600 and secs % 3600 == 0:
+            unit_idx, val = 2, secs // 3600
+        elif secs >= 60 and secs % 60 == 0:
+            unit_idx, val = 1, secs // 60
+        else:
+            unit_idx, val = 0, secs
+        self.combo_delay_unit.blockSignals(True)
+        self.combo_delay_unit.setCurrentIndex(unit_idx)
+        self.combo_delay_unit.blockSignals(False)
+        self._on_delay_unit_changed()
+        self.spin_delay.setValue(val)
+
+    def _get_delay_seconds(self) -> int:
+        mult = int(self.combo_delay_unit.currentData() or 1)
+        secs = self.spin_delay.value() * mult
+        return max(MIN_DELAY_SECS, min(MAX_DELAY_SECS, secs))
+
     def _load_global_settings(self) -> None:
         if self.controller.store:
             policy, _ver = self.controller.get_global_policy()
-            self.spin_delay.setValue(policy.deferral_delay_secs)
+            self._set_delay_seconds(policy.deferral_delay_secs)
             self.spin_overall_cap.setValue(policy.overall_cap)
             self.m_new.setChecked(policy.manual_eligibility.new)
             self.m_learn.setChecked(policy.manual_eligibility.learning)
@@ -171,7 +206,7 @@ class DeferredRetrievalDialog(QDialog):
         policy = PresetPolicy(
             manual_enabled=True,
             auto_enabled=False,
-            deferral_delay_secs=self.spin_delay.value(),
+            deferral_delay_secs=self._get_delay_seconds(),
             overall_cap=self.spin_overall_cap.value(),
             manual_eligibility=EligibilityMask(
                 new=self.m_new.isChecked(),
