@@ -801,6 +801,20 @@ class SnoozeController:
         mw.reviewer.nextCard()
         return True
 
+    def undo_latest_snooze(self) -> bool:
+        if not self._can_access_col() or self._last_snooze_undo is None:
+            tooltip("No recent snooze to undo.")
+            return False
+        if mw.state == "review" and mw.reviewer.state == "transition":
+            return False
+        try:
+            mw.undo()
+            return self._last_snooze_undo is None
+        except Exception:
+            logger.exception("Could not undo latest snooze.")
+            tooltip("Could not undo Snooze.")
+            return False
+
     def cancel_snooze(self, cycle_uuid: str) -> bool:
         if not self._can_access_col():
             return False
@@ -823,12 +837,20 @@ class SnoozeController:
 
     def start_resolve_now_pass(self, deck_id: int | None = None) -> int:
         """Selectively unbury only snoozed cards in deck scope and enter review."""
-        if not self._can_access_col() or mw.state not in ("overview", "review"):
+        if not self._can_access_col() or mw.state not in ("deckBrowser", "overview", "review"):
             return 0
         if mw.state == "review" and mw.reviewer.state == "transition":
             return 0
         target_did = int(deck_id) if deck_id is not None else int(mw.col.decks.selected())
         buried_ids = self._buried_snoozed_ids_for_deck(target_did)
+        if not buried_ids and deck_id is None and mw.state == "deckBrowser":
+            # If launched from Deck Browser while another deck is selected, pick the first deck with buried snoozes.
+            for c in self.store.list_active_cycles():
+                cand = self._buried_snoozed_ids_for_deck(int(c.deck_id))
+                if cand:
+                    target_did = int(c.deck_id)
+                    buried_ids = cand
+                    break
         if not buried_ids:
             tooltip("No buried snoozed cards in the selected deck.")
             return 0

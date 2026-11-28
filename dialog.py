@@ -100,8 +100,14 @@ class DeferredRetrievalDialog(QDialog):
 
         self.spin_overall_cap = QSpinBox()
         self.spin_overall_cap.setRange(0, 999)
-        self.spin_overall_cap.setSpecialValueText("Unlimited (0)")
-        form.addRow("Snooze cap per cycle:", self.spin_overall_cap)
+        cap_col = QVBoxLayout()
+        cap_col.setContentsMargins(0, 0, 0, 0)
+        cap_col.setSpacing(2)
+        cap_col.addWidget(self.spin_overall_cap)
+        cap_hint = QLabel("0 = unlimited")
+        cap_hint.setStyleSheet("opacity: 0.72; font-size: 11px;")
+        cap_col.addWidget(cap_hint)
+        form.addRow("Snooze cap per cycle:", cap_col)
 
         layout.addWidget(trig_group)
 
