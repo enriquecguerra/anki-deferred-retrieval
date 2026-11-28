@@ -807,13 +807,23 @@ class SnoozeController:
             return False
         if mw.state == "review" and mw.reviewer.state == "transition":
             return False
+        cycle_uuid, event_id, cid, _base = self._last_snooze_undo
+        self._ignoring_own_op = True
         try:
-            mw.undo()
-            return self._last_snooze_undo is None
+            mw.col.undo()
+            self.store.undo_latest_snooze(cycle_uuid, expected_event_id=event_id)
+            self._last_snooze_undo = None
+            self._arm_next_expiry_wakeup()
+            mw.update_undo_actions()
+            mw.reset()
+            tooltip("Snooze undone.")
+            return True
         except Exception:
             logger.exception("Could not undo latest snooze.")
             tooltip("Could not undo Snooze.")
             return False
+        finally:
+            self._ignoring_own_op = False
 
     def cancel_snooze(self, cycle_uuid: str) -> bool:
         if not self._can_access_col():
