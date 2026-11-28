@@ -132,6 +132,16 @@ class DeferredRetrievalDialog(QDialog):
         kb_form.addRow(undo_note)
         layout.addWidget(kb_group)
 
+        # Limitations / behavior notice
+        notice = QLabel(
+            "Note: Snooze uses Anki's native bury system. Clicking Anki's Unbury button or crossing day rollover "
+            "will also unbury snoozed cards. Cards snoozed on this computer and synced to another device will "
+            "remain buried on that device until unburied or day rollover."
+        )
+        notice.setWordWrap(True)
+        notice.setStyleSheet("opacity: 0.78; font-size: 11px;")
+        layout.addWidget(notice)
+
         # Save button
         save_row = QHBoxLayout()
         save_row.addStretch(1)
