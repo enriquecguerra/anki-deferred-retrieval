@@ -173,6 +173,16 @@ class TestDeferredRetrievalCore(unittest.TestCase):
             self.assertEqual(check.execute("SELECT COUNT(*) FROM snooze_cycle").fetchone(), (0,))
             self.assertEqual(check.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def _legacy_parking_intent(self, db: _MockDB, cid: int, *, parked: bool = True) -> None:
+        row = db.first("SELECT queue, nid, did, odid, type, mod, usn, reps, due, ivl FROM cards WHERE id = ?", cid)
+        with closing(sqlite3.connect(self.store.db_path)) as legacy, legacy:
+            legacy.execute(
+                "INSERT INTO queue_parking VALUES (?, ?, ?, ?)",
+                (self.store.lineage_uuid, cid, row[0], json.dumps(row[1:])),
+            )
+        if parked:
+            db.execute("UPDATE cards SET queue = -2 WHERE id = ?", cid)
+
     def test_parking_recovery_after_sidecar_reopen(self) -> None:
         db = _MockDB()
         self.addCleanup(db.conn.close)
@@ -183,9 +193,7 @@ class TestDeferredRetrievalCore(unittest.TestCase):
             "INSERT INTO cards VALUES (102, 10, 1, 0, 2, -2, 100, 5, 50, -1, 10);"
         )
         before = db.first("SELECT * FROM cards WHERE id=101")
-        p = parking.QueueParking(self.store, db)
-        self.assertTrue(p.park(101, 2))
-        self.assertFalse(p.park(102, 2))
+        self._legacy_parking_intent(db, 101)
         path = self.store.db_path
         self.store.close()
         self.store = storage.SnoozeStore(path, native_profile_id="test_profile")
@@ -205,11 +213,11 @@ class TestDeferredRetrievalCore(unittest.TestCase):
             "ALTER TABLE cards ADD COLUMN ivl INTEGER DEFAULT 10;"
             "INSERT INTO cards VALUES (101, 10, 1, 0, 2, 2, 100, 5, 50, -1, 10);"
         )
-        self.store.record_parking_intent(101, 2, (10, 1, 0, 2, 100, -1, 5, 50, 10))
+        self._legacy_parking_intent(db, 101, parked=False)
         p = parking.QueueParking(self.store, db)
         self.assertTrue(p.release(101, *self.store.parking_records()[101]))
         self.assertEqual(db.first("SELECT queue FROM cards WHERE id=101"), (2,))
-        self.assertIsNone(self.store.parking_record(101))
+        self.assertNotIn(101, self.store.parking_records())
 
     def test_parking_does_not_overwrite_a_changed_buried_row(self) -> None:
         db = _MockDB()
@@ -220,7 +228,7 @@ class TestDeferredRetrievalCore(unittest.TestCase):
             "INSERT INTO cards VALUES (101, 10, 1, 0, 2, 2, 100, 5, 50, -1, 10);"
         )
         p = parking.QueueParking(self.store, db)
-        self.assertTrue(p.park(101, 2))
+        self._legacy_parking_intent(db, 101)
         db.conn.execute("UPDATE cards SET mod=101 WHERE id=101")
         self.assertFalse(p.release(101, *self.store.parking_records()[101]))
         self.assertEqual(db.first("SELECT queue FROM cards WHERE id=101"), (-2,))
@@ -241,7 +249,24 @@ class TestDeferredRetrievalCore(unittest.TestCase):
         finally:
             migrated.close()
 
-    def test_spotlight_parking_and_batch_release(self) -> None:
+    def test_migrate_v2_preserves_journal_without_claiming_native_buries(self) -> None:
+        db = _MockDB()
+        self.addCleanup(db.conn.close)
+        db.conn.executescript(
+            "ALTER TABLE cards ADD COLUMN usn INTEGER DEFAULT 0;"
+            "ALTER TABLE cards ADD COLUMN ivl INTEGER DEFAULT 10;"
+            "INSERT INTO cards VALUES (501, 50, 1, 0, 2, 2, 100, 1, 5, 0, 10);"
+        )
+        self._legacy_parking_intent(db, 501)
+        path = self.store.db_path
+        self.store.close()
+        with closing(sqlite3.connect(path)) as legacy:
+            legacy.executescript("DROP TABLE native_snooze_bury; PRAGMA user_version = 2;")
+        self.store = storage.SnoozeStore(path, native_profile_id="test_profile")
+        self.assertIn(501, self.store.parking_records())
+        self.assertEqual(self.store.list_native_buries(), [])
+
+    def test_spotlight_legacy_recovery(self) -> None:
         db = _MockDB()
         self.addCleanup(db.conn.close)
         # 501: target card (note 50); 502: sibling of target (note 50);
@@ -258,16 +283,9 @@ class TestDeferredRetrievalCore(unittest.TestCase):
             "INSERT INTO cards VALUES (506, 54, 1, 0, 2, -2, 100, 3, 4, 0, 10);"
         )
 
-        qp = parking.QueueParking(self.store, db)
-        parked = qp.park_spotlight(
-            deck_ids=[1],
-            keep_card_ids={501},
-            exclude_note_ids={50},
-            today=10,
-            cutoff=2000,
-        )
-        # Only 503 and 504 should be spotlight-parked (501 kept, 502 excluded sibling, 505 future, 506 already -2)
-        self.assertEqual(sorted(parked), [503, 504])
+        # Seed two legacy Spotlight rows without invoking the retired writer.
+        self._legacy_parking_intent(db, 503)
+        self._legacy_parking_intent(db, 504)
         self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 501")[0], 2)
         self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 502")[0], 0)
         self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 503")[0], -2)
@@ -338,6 +356,7 @@ class TestDeferredRetrievalCore(unittest.TestCase):
 
     def test_reconciliation_external_review_and_pending_grade(self) -> None:
         col = _MockCol()
+        self.addCleanup(col.db.conn.close)
         col.db.conn.execute("INSERT INTO cards VALUES (301, 30, 1, 0, 2, 2, 100, 5, 50)")
         col.db.conn.execute("INSERT INTO cards VALUES (302, 31, 1, 0, 2, 2, 100, 5, 50)")
         col.db.conn.execute("INSERT INTO revlog VALUES (500, 301, 3, 10, 1)")
@@ -438,6 +457,15 @@ class TestDeferredRetrievalCore(unittest.TestCase):
         totals = t.pause_totals()
         self.assertEqual(totals["audio"], 5000)
         self.assertEqual(totals["window_inactive"], 7000)
+
+    def test_sqlite_snapshot_does_not_replace_concurrent_destination(self) -> None:
+        destination = self.tmp_dir / "race.sqlite"
+        with self.assertRaises(FileExistsError):
+            with self.store._export_target(destination, exclusive=True) as temporary:
+                temporary.write_bytes(b"snapshot")
+                destination.write_bytes(b"other writer")
+        self.assertEqual(destination.read_bytes(), b"other writer")
+        self.assertEqual(list(self.tmp_dir.glob(".snooze-export-*")), [])
 
     def test_exports_sqlite_csv_jsonl(self) -> None:
         self.store.record_snooze(

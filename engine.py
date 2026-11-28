@@ -10,7 +10,7 @@ from .models import (
     card_stage_from_type_queue,
     sibling_bury_stage,
 )
-from .storage import ActiveCycle, SnoozeStore, now_utc_ms
+from .storage import ActiveCycle, SnoozeStore
 
 
 @dataclass
@@ -38,15 +38,12 @@ def check_snooze_eligibility(
     card_queue: int,
     is_filtered: bool,
     trigger_type: str,
-    in_resolve_pass: bool = False,
 ) -> EligibilityResult:
     if is_filtered:
         return EligibilityResult(False, "filtered_or_custom_study")
     if card_queue not in (0, 1, 2, 3) or card_type not in (0, 1, 2, 3):
         return EligibilityResult(False, "unsupported_card_state")
 
-    if in_resolve_pass:
-        return EligibilityResult(False, "resolve_pass_active")
     stage = card_stage_from_type_queue(card_type, card_queue)
 
     if trigger_type == "manual":
@@ -140,11 +137,6 @@ def filter_candidate_cards(
     return result
 
 
-def next_expiry_ms(active_cycles: list[ActiveCycle], now_ms: int) -> int | None:
-    future = [c.scheduled_resume_ts for c in active_cycles if c.scheduled_resume_ts > now_ms]
-    return min(future) if future else None
-
-
 def reconcile_with_collection(store: SnoozeStore, col: Any, session_uuid: str | None = None) -> dict[str, int]:
     """
     Reconcile pending_grade markers and active snooze cycles against live collection state.
@@ -227,27 +219,21 @@ def reconcile_with_collection(store: SnoozeStore, col: Any, session_uuid: str | 
             counts["invalidated_state_change"] += 1
             continue
 
-        baseline_rid = cycle.baseline_revlog_id or 0
-        new_revlog = col.db.first(
-            "SELECT id FROM revlog WHERE cid = ? AND id > ? AND type IN (0, 1, 2, 3) ORDER BY id DESC LIMIT 1",
+        recent = col.db.all(
+            "SELECT id, ease, ivl FROM revlog WHERE cid = ? AND type IN (0, 1, 2, 3) ORDER BY id DESC LIMIT 10",
             cycle.card_id,
-            baseline_rid,
         )
-        if new_revlog:
+        if recent and recent[0][0] > (cycle.baseline_revlog_id or 0):
             store.invalidate_cycle(
                 cycle.cycle_uuid,
                 "invalidated_external_review",
-                f"new_revlog_id={new_revlog[0]}",
+                f"new_revlog_id={recent[0][0]}",
                 session_uuid=session_uuid,
             )
             counts["invalidated_external_review"] += 1
             continue
 
-        # Check recent history digest for out-of-order revlog inserts
-        recent = col.db.all(
-            "SELECT id, ease, ivl FROM revlog WHERE cid = ? AND type IN (0, 1, 2, 3) ORDER BY id DESC LIMIT 10",
-            cycle.card_id,
-        )
+        # The same result detects out-of-order history changes.
         if compute_history_hash([(int(r[0]), int(r[1]), int(r[2])) for r in recent]) != cycle.history_hash:
             store.invalidate_cycle(
                 cycle.cycle_uuid,
@@ -258,9 +244,8 @@ def reconcile_with_collection(store: SnoozeStore, col: Any, session_uuid: str | 
             counts["invalidated_external_review"] += 1
             continue
 
-        # Startup and explicit reconciliation release journal-owned parks first.
-        # Native burial is temporary and does not by itself invalidate a cycle.
-        # Compare stored fields directly for compatibility with v1 digests.
+        # Native burial and rollover do not by themselves invalidate a snooze.
+        # Validate scheduling fields independently of the temporary queue and mod/usn.
         queue_changed = int(cqueue) >= 0 and int(cqueue) != cycle.card_queue_at_snooze
         state_changed = (
             int(_nid) != cycle.note_id

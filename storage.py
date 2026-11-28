@@ -206,6 +206,38 @@ CREATE TABLE IF NOT EXISTS queue_parking (
 """
 
 
+NATIVE_BURY_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS native_snooze_bury (
+    event_id TEXT PRIMARY KEY REFERENCES snooze_event(event_id) ON DELETE CASCADE,
+    scheduler_day INTEGER NOT NULL,
+    card_fingerprint_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lifecycle_cycle ON lifecycle_event(cycle_uuid);
+"""
+
+_CURRENT_NATIVE_BURIES = (
+    " FROM native_snooze_bury nb JOIN snooze_event se USING (event_id) "
+    "JOIN snooze_cycle sc USING (cycle_uuid) "
+    "WHERE sc.lineage_uuid = ? AND sc.epoch = ? AND sc.status = 'active' "
+    "AND se.undone = 0 AND se.sequence_num = ("
+    "SELECT MAX(e.sequence_num) FROM snooze_event e WHERE e.cycle_uuid = sc.cycle_uuid AND e.undone = 0)"
+)
+
+
+@dataclass(frozen=True)
+class NativeSnoozeBury:
+    cycle_uuid: str
+    event_id: str
+    card_id: int
+    note_id: int
+    deck_id: int
+    original_queue: int
+    snoozed_at_ts: int
+    resume_ts: int
+    scheduler_day: int
+    fingerprint: tuple[int, ...]
+
+
 class SnoozeStore:
     """Thread-safe local SQLite sidecar (`snooze_log.sqlite`)."""
 
@@ -235,12 +267,60 @@ class SnoozeStore:
             # A parking intent must be durable before writing to the collection.
             self._conn.execute("PRAGMA synchronous = FULL;")
             version = self._conn.execute("PRAGMA user_version;").fetchone()[0]
-            if version not in (0, 1, SCHEMA_VERSION):
+            if version not in (0, 1, 2, SCHEMA_VERSION):
                 raise ValueError(f"Unsupported snooze database version: {version}")
             if version < SCHEMA_VERSION:
                 self._conn.executescript(
-                    f"BEGIN IMMEDIATE;\n{SCHEMA_SQL}\n{PARKING_SCHEMA_SQL}\n"
+                    f"BEGIN IMMEDIATE;\n{SCHEMA_SQL}\n{PARKING_SCHEMA_SQL}\n{NATIVE_BURY_SCHEMA_SQL}\n"
                     f"PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
+                )
+
+    def record_native_bury(self, event_id: str, scheduler_day: int, fingerprint: tuple[int, ...]) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute(
+                "DELETE FROM native_snooze_bury WHERE event_id IN ("
+                "SELECT event_id FROM snooze_event "
+                "WHERE cycle_uuid = (SELECT cycle_uuid FROM snooze_event WHERE event_id = ?))",
+                (event_id,),
+            )
+            self._conn.execute(
+                "INSERT INTO native_snooze_bury VALUES (?, ?, ?)",
+                (event_id, scheduler_day, json.dumps(fingerprint)),
+            )
+
+    def list_native_buries(self, *, due_by: int | None = None) -> list[NativeSnoozeBury]:
+        sql = (
+            "SELECT sc.cycle_uuid, se.event_id, sc.card_id, sc.note_id, sc.deck_id, sc.card_queue_at_snooze, "
+            "se.snoozed_at_ts, se.scheduled_resume_ts, nb.scheduler_day, nb.card_fingerprint_json" + _CURRENT_NATIVE_BURIES
+        )
+        args = (self.lineage_uuid, self.epoch)
+        if due_by is not None:
+            sql += " AND se.scheduled_resume_ts <= ?"
+            args += (due_by,)
+        with self._lock:
+            return [
+                NativeSnoozeBury(*row[:9], tuple(json.loads(row[9])))
+                for row in self._conn.execute(sql, args)
+            ]
+
+    def next_native_expiry(self, *, after: int | None = None) -> int | None:
+        sql = "SELECT MIN(se.scheduled_resume_ts)" + _CURRENT_NATIVE_BURIES
+        args = (self.lineage_uuid, self.epoch)
+        if after is not None:
+            sql += " AND se.scheduled_resume_ts > ?"
+            args += (after,)
+        with self._lock:
+            return self._conn.execute(
+                sql, args,
+            ).fetchone()[0]
+
+    def forget_native_buries(self, event_ids: list[str]) -> None:
+        if event_ids:
+            with self._lock, self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.executemany(
+                    "DELETE FROM native_snooze_bury WHERE event_id = ?", ((event_id,) for event_id in event_ids),
                 )
 
     def parking_records(self) -> dict[int, tuple[int, tuple[int, ...]]]:
@@ -251,62 +331,12 @@ class SnoozeStore:
             )
             return {row[0]: (row[1], tuple(json.loads(row[2]))) for row in rows}
 
-    def parking_record(self, card_id: int) -> tuple[int, tuple[int, ...]] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT original_queue, fingerprint_json FROM queue_parking WHERE lineage_uuid = ? AND card_id = ?",
-                (self.lineage_uuid, card_id),
-            ).fetchone()
-            return (row[0], tuple(json.loads(row[1]))) if row else None
-
-    def record_parking_intent(self, card_id: int, queue: int, fingerprint: tuple[int, ...]) -> None:
-        with self._lock:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO queue_parking (lineage_uuid, card_id, original_queue, fingerprint_json) "
-                "VALUES (?, ?, ?, ?)",
-                (self.lineage_uuid, card_id, queue, json.dumps(fingerprint)),
-            )
-
-    def record_parking_intents(self, entries: list[tuple[int, int, tuple[int, ...]]]) -> None:
-        if not entries:
-            return
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                self._conn.executemany(
-                    "INSERT OR REPLACE INTO queue_parking (lineage_uuid, card_id, original_queue, fingerprint_json) "
-                    "VALUES (?, ?, ?, ?)",
-                    [(self.lineage_uuid, cid, q, json.dumps(fp)) for cid, q, fp in entries],
-                )
-                self._conn.execute("COMMIT;")
-            except Exception:
-                self._conn.execute("ROLLBACK;")
-                raise
-
     def forget_parking(self, card_id: int) -> None:
         with self._lock:
             self._conn.execute(
                 "DELETE FROM queue_parking WHERE lineage_uuid = ? AND card_id = ?",
                 (self.lineage_uuid, card_id),
             )
-
-    def forget_parkings(self, card_ids: list[int]) -> None:
-        if not card_ids:
-            return
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                for i in range(0, len(card_ids), 400):
-                    chunk = card_ids[i : i + 400]
-                    ph = ",".join("?" * len(chunk))
-                    self._conn.execute(
-                        f"DELETE FROM queue_parking WHERE lineage_uuid = ? AND card_id IN ({ph})",
-                        (self.lineage_uuid, *chunk),
-                    )
-                self._conn.execute("COMMIT;")
-            except Exception:
-                self._conn.execute("ROLLBACK;")
-                raise
 
     def _ensure_identity(self, native_profile_id: str) -> tuple[str, str, int]:
         # Opaque profile hash so no username/path leaks into the DB
@@ -706,28 +736,38 @@ class SnoozeStore:
                 raise
 
     def cancel_cycle(self, cycle_uuid: str, session_uuid: str | None = None, reason: str = "user_cancel") -> bool:
+        return bool(self.cancel_cycles([cycle_uuid], session_uuid=session_uuid, reason=reason))
+
+    def cancel_cycles(
+        self, cycle_uuids: list[str], session_uuid: str | None = None, reason: str = "user_cancel",
+    ) -> int:
+        if not cycle_uuids:
+            return 0
         ts = now_utc_ms()
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                cur = self._conn.execute(
+        cancelled = 0
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            for cycle_uuid in cycle_uuids:
+                result = self._conn.execute(
                     "UPDATE snooze_cycle SET status = 'cancelled', close_reason = ?, closed_ts = ? "
-                    "WHERE cycle_uuid = ? AND status = 'active'",
-                    (reason, ts, cycle_uuid),
+                    "WHERE cycle_uuid = ? AND lineage_uuid = ? AND epoch = ? AND status = 'active'",
+                    (reason, ts, cycle_uuid, self.lineage_uuid, self.epoch),
                 )
-                if cur.rowcount == 0:
-                    self._conn.execute("ROLLBACK;")
-                    return False
+                if result.rowcount == 0:
+                    continue
+                self._conn.execute("DELETE FROM pending_grade WHERE cycle_uuid = ?", (cycle_uuid,))
+                self._conn.execute(
+                    "DELETE FROM native_snooze_bury WHERE event_id IN "
+                    "(SELECT event_id FROM snooze_event WHERE cycle_uuid = ?)",
+                    (cycle_uuid,),
+                )
                 self._conn.execute(
                     "INSERT INTO lifecycle_event (event_id, reviewer_session_uuid, cycle_uuid, timestamp, "
                     "event_type, reason) VALUES (?, ?, ?, ?, 'cycle_cancelled', ?)",
                     (str(uuid.uuid4()), session_uuid, cycle_uuid, ts, reason),
                 )
-                self._conn.execute("COMMIT;")
-                return True
-            except Exception:
-                self._conn.execute("ROLLBACK;")
-                raise
+                cancelled += 1
+        return cancelled
 
     def mark_resumption(self, cycle_uuid: str, ts_ms: int | None = None) -> None:
         ts = ts_ms if ts_ms is not None else now_utc_ms()
@@ -820,12 +860,15 @@ class SnoozeStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
-                self._conn.execute(
+                result = self._conn.execute(
                     "UPDATE snooze_cycle SET status = 'answered', final_grade = ?, revlog_id = ?, "
                     "closed_ts = ?, close_reason = 'answered' "
                     "WHERE cycle_uuid = ? AND status = 'active'",
                     (int(final_grade), revlog_id, ts, cycle_uuid),
                 )
+                if result.rowcount == 0:
+                    self._conn.execute("ROLLBACK;")
+                    return
                 self._conn.execute("DELETE FROM pending_grade WHERE cycle_uuid = ?", (cycle_uuid,))
                 self._conn.execute(
                     "INSERT INTO lifecycle_event (event_id, reviewer_session_uuid, cycle_uuid, timestamp, "
@@ -836,6 +879,27 @@ class SnoozeStore:
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
+
+    def reopen_answered_cycle(self, cycle_uuid: str, revlog_id: int) -> bool:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            result = self._conn.execute(
+                "UPDATE snooze_cycle AS sc SET status = 'active', final_grade = NULL, revlog_id = NULL, "
+                "closed_ts = NULL, close_reason = NULL "
+                "WHERE sc.cycle_uuid = ? AND sc.lineage_uuid = ? AND sc.epoch = ? "
+                "AND sc.status = 'answered' AND sc.revlog_id = ? AND NOT EXISTS ("
+                "SELECT 1 FROM snooze_cycle other WHERE other.lineage_uuid = sc.lineage_uuid "
+                "AND other.epoch = sc.epoch AND other.card_id = sc.card_id AND other.status = 'active')",
+                (cycle_uuid, self.lineage_uuid, self.epoch, revlog_id),
+            )
+            if result.rowcount == 0:
+                return False
+            self._conn.execute(
+                "DELETE FROM lifecycle_event WHERE cycle_uuid = ? AND native_revlog_id = ? "
+                "AND event_type = 'final_grade_committed'",
+                (cycle_uuid, revlog_id),
+            )
+            return True
 
     def clear_pending_grade(self, cycle_uuid: str) -> None:
         with self._lock:
@@ -852,7 +916,7 @@ class SnoozeStore:
             rows = self._conn.execute(
                 "SELECT pg.*, sc.card_id, sc.reps_at_snooze, sc.due_at_snooze "
                 "FROM pending_grade pg JOIN snooze_cycle sc ON pg.cycle_uuid = sc.cycle_uuid "
-                "WHERE sc.lineage_uuid = ? AND sc.epoch = ?",
+                "WHERE sc.lineage_uuid = ? AND sc.epoch = ? AND sc.status = 'active'",
                 (self.lineage_uuid, self.epoch),
             ).fetchall()
             return [dict(r) for r in rows]
@@ -881,7 +945,7 @@ class SnoozeStore:
     # --- Exports (consistent SQLite backup, CSV, JSONL) ---
 
     @contextmanager
-    def _export_target(self, dest: Path):
+    def _export_target(self, dest: Path, *, exclusive: bool = False):
         destination = dest.resolve()
         for database in (self.db_path, self.db_path.parent / "collection.anki2"):
             for suffix in ("", "-wal", "-shm", "-journal"):
@@ -896,7 +960,12 @@ class SnoozeStore:
         temporary = Path(name)
         try:
             yield temporary
-            os.replace(temporary, dest)
+            if exclusive and os.name == "nt":
+                os.rename(temporary, dest)
+            elif exclusive:
+                os.link(temporary, dest)
+            else:
+                os.replace(temporary, dest)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -904,16 +973,24 @@ class SnoozeStore:
         dest = Path(dest_path)
         if dest.exists() or any(Path(f"{dest}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
             raise FileExistsError("Choose a new file for the SQLite snapshot.")
-        with self._lock, self._export_target(dest) as temporary:
+        with self._lock, self._export_target(dest, exclusive=True) as temporary:
             dst_conn = sqlite3.connect(str(temporary))
             try:
                 deadline = time.monotonic() + 3
+                best_remaining: int | None = None
 
-                def check_contention(status: int, _remaining: int, _total: int) -> None:
-                    if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and time.monotonic() >= deadline:
-                        raise TimeoutError("The database stayed busy during snapshot export.")
+                def check_progress(status: int, remaining: int, _total: int) -> None:
+                    nonlocal best_remaining, deadline
+                    now = time.monotonic()
+                    if status in (sqlite3.SQLITE_OK, sqlite3.SQLITE_DONE) and (
+                        best_remaining is None or remaining < best_remaining
+                    ):
+                        best_remaining = remaining
+                        deadline = now + 3
+                    if status != sqlite3.SQLITE_DONE and now >= deadline:
+                        raise TimeoutError("The SQLite snapshot stopped making progress.")
 
-                self._conn.backup(dst_conn, pages=128, progress=check_contention, sleep=0.05)
+                self._conn.backup(dst_conn, pages=128, progress=check_progress, sleep=0.05)
                 dst_conn.execute("PRAGMA journal_mode = DELETE")
             finally:
                 dst_conn.close()

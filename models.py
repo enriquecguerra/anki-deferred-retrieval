@@ -4,11 +4,13 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MIN_DELAY_SECS = 1
 MAX_DELAY_SECS = 7 * 24 * 3600  # 7 days
 DEFAULT_DELAY_SECS = 30 * 60  # 30 minutes
+
+MAX_SNOOZE_CAP = 999
 
 MIN_TIMEOUT_SECS = 1
 MAX_TIMEOUT_SECS = 600
@@ -61,7 +63,7 @@ class PresetPolicy:
     def validated(self) -> "PresetPolicy":
         delay = max(MIN_DELAY_SECS, min(MAX_DELAY_SECS, int(self.deferral_delay_secs)))
         timeout = max(MIN_TIMEOUT_SECS, min(MAX_TIMEOUT_SECS, int(self.auto_timeout_secs)))
-        overall_cap = max(0, int(self.overall_cap))
+        overall_cap = max(0, min(MAX_SNOOZE_CAP, int(self.overall_cap)))
         auto_cap = max(0, int(self.auto_cap))
         return PresetPolicy(
             manual_enabled=bool(self.manual_enabled),
