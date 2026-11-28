@@ -267,12 +267,46 @@ class SnoozeStore:
                 (self.lineage_uuid, card_id, queue, json.dumps(fingerprint)),
             )
 
+    def record_parking_intents(self, entries: list[tuple[int, int, tuple[int, ...]]]) -> None:
+        if not entries:
+            return
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO queue_parking (lineage_uuid, card_id, original_queue, fingerprint_json) "
+                    "VALUES (?, ?, ?, ?)",
+                    [(self.lineage_uuid, cid, q, json.dumps(fp)) for cid, q, fp in entries],
+                )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
     def forget_parking(self, card_id: int) -> None:
         with self._lock:
             self._conn.execute(
                 "DELETE FROM queue_parking WHERE lineage_uuid = ? AND card_id = ?",
                 (self.lineage_uuid, card_id),
             )
+
+    def forget_parkings(self, card_ids: list[int]) -> None:
+        if not card_ids:
+            return
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                for i in range(0, len(card_ids), 400):
+                    chunk = card_ids[i : i + 400]
+                    ph = ",".join("?" * len(chunk))
+                    self._conn.execute(
+                        f"DELETE FROM queue_parking WHERE lineage_uuid = ? AND card_id IN ({ph})",
+                        (self.lineage_uuid, *chunk),
+                    )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
 
     def _ensure_identity(self, native_profile_id: str) -> tuple[str, str, int]:
         # Opaque profile hash so no username/path leaks into the DB

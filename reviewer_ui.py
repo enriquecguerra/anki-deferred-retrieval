@@ -83,6 +83,7 @@ class SnoozeController:
         self._undo_action_connected = False
         self._return_once_card_id: int | None = None
         self._resolve_card_ids: set[int] | None = None
+        self._spotlight_card_ids: set[int] = set()
 
         # Expiry timer & banner
         self._expiry_qt_timer: QTimer | None = None
@@ -287,16 +288,46 @@ class SnoozeController:
             return False
         try:
             parking = QueueParking(self.store, mw.col.db)
-            failed = [
-                cid for cid, (queue, fingerprint) in self.store.parking_records().items()
-                if not parking.release(cid, queue, fingerprint)
-            ]
+            failed = parking.release_many(self.store.parking_records())
+            self._spotlight_card_ids.clear()
             if failed:
                 logger.error("Ambiguous native sibling-bury or Snooze park for cards %s", failed)
             return not failed
         except Exception:
             logger.exception("Could not restore Snooze queue parking.")
             return False
+
+    def _release_spotlight(self) -> bool:
+        if not self._spotlight_card_ids:
+            return True
+        if not self.store or not mw or not mw.col or mw.col.db is None:
+            return False
+        try:
+            all_records = self.store.parking_records()
+            subset = {cid: all_records[cid] for cid in self._spotlight_card_ids if cid in all_records}
+            failed = QueueParking(self.store, mw.col.db).release_many(subset)
+            self._spotlight_card_ids.difference_update(set(subset.keys()) - set(failed))
+            if failed:
+                logger.error("Could not release spotlight-parked cards %s", failed)
+            return not failed
+        except Exception:
+            logger.exception("Could not release spotlight-parked cards.")
+            return False
+
+    def _selected_deck_tree(self) -> set[int]:
+        if not mw or not mw.col:
+            return set()
+        try:
+            did = int(mw.col.decks.selected())
+        except Exception:
+            return set()
+        allowed = {did}
+        try:
+            for _name, child_did in mw.col.decks.children(did):
+                allowed.add(int(child_did))
+        except Exception:
+            pass
+        return allowed
 
     def _release_card(self, card_id: int) -> bool:
         record = self.store.parking_record(card_id)
@@ -322,9 +353,14 @@ class SnoozeController:
                 and c.card_id != self._return_once_card_id
                 and (self._resolve_card_ids is None or c.card_id not in self._resolve_card_ids)
             }
-            for cid, (queue, fingerprint) in records.items():
-                if cid not in desired and not parking.release(cid, queue, fingerprint):
-                    raise RuntimeError(f"Could not restore parked card {cid}")
+            to_release = {
+                cid: rec for cid, rec in records.items()
+                if cid not in desired and cid not in self._spotlight_card_ids
+            }
+            if to_release:
+                failed = parking.release_many(to_release)
+                if failed:
+                    raise RuntimeError(f"Could not restore parked cards {failed}")
             for cid, cycle in desired.items():
                 if cid not in records:
                     parking.park(cid, cycle.card_queue_at_snooze, (
@@ -371,18 +407,18 @@ class SnoozeController:
         def next_native_card(*args: Any, **kwargs: Any) -> Any:
             if self._queue_wrapper is None or self._queue_wrapper[2] is not next_native_card:
                 return original(*args, **kwargs)
-            if self._can_manage_queue() and not self.sync_local_queue_parking():
-                tooltip("Snooze queue update failed. Review stopped.")
-                return None
+            if self._can_manage_queue():
+                if not self._release_spotlight() or not self.sync_local_queue_parking():
+                    tooltip("Snooze queue update failed. Review stopped.")
+                    return None
+            priority_mode, targets, allowed_dids = self._compute_priority_targets()
             result = original(*args, **kwargs)
-            if self._resolve_card_ids is not None:
+            if targets and self._can_manage_queue():
                 card = reviewer.card
-                if card is None or int(card.id) not in self._resolve_card_ids:
-                    self._resolve_card_ids = None
-                    self.sync_local_queue_parking()
-                    reviewer.card = None
-                    reviewer._v3 = None
-                    tooltip("No snoozed card is at the front of Anki's queue. Continue normal study first.")
+                if card is None or int(card.id) not in targets:
+                    result = self._spotlight_targets(
+                        reviewer, original, args, kwargs, priority_mode, targets, allowed_dids,
+                    )
             return result
 
         self._queue_wrapper = (reviewer, original, next_native_card)
@@ -394,6 +430,82 @@ class SnoozeController:
             if reviewer._get_next_v3_card is installed:
                 reviewer._get_next_v3_card = original
             self._queue_wrapper = None
+
+    def _compute_priority_targets(self) -> tuple[str | None, set[int], set[int]]:
+        """Determine if an undone, Resolve-Now, or timer-expired card must jump to queue[0]."""
+        if not self._can_manage_queue():
+            return None, set(), set()
+        allowed_dids = self._selected_deck_tree()
+        if self._return_once_card_id is not None:
+            cid = self._return_once_card_id
+            self._return_once_card_id = None
+            return "undo", {cid}, allowed_dids
+        if self._resolve_card_ids is not None:
+            return "resolve", set(self._resolve_card_ids), allowed_dids
+        if not allowed_dids:
+            return None, set(), set()
+        now = now_utc_ms()
+        expired = {
+            c.card_id for c in self.store.list_active_cycles()
+            if c.deck_id in allowed_dids and c.scheduled_resume_ts <= now
+        }
+        if expired:
+            return "expiry", expired, allowed_dids
+        return None, set(), allowed_dids
+
+    def _spotlight_targets(
+        self,
+        reviewer: Any,
+        original: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        priority_mode: str | None,
+        targets: set[int],
+        allowed_dids: set[int],
+    ) -> Any:
+        """Temporarily park competing due cards in allowed_dids so a target rises to Rust V3 queue[0]."""
+        sched = getattr(mw.col, "sched", None)
+        today = getattr(sched, "today", None)
+        cutoff = getattr(sched, "day_cutoff", None)
+        if allowed_dids and isinstance(today, int) and isinstance(cutoff, int) and mw.col.db is not None:
+            try:
+                parking = QueueParking(self.store, mw.col.db)
+                ph = ",".join("?" * len(targets))
+                exclude_nids = {
+                    int(r[0]) for r in mw.col.db.all(f"SELECT nid FROM cards WHERE id IN ({ph})", *targets)
+                }
+                parked = parking.park_spotlight(
+                    list(allowed_dids),
+                    keep_card_ids=targets,
+                    exclude_note_ids=exclude_nids,
+                    today=today,
+                    cutoff=cutoff,
+                )
+                self._spotlight_card_ids.update(parked)
+                result = original(*args, **kwargs)
+                card = reviewer.card
+                # If a sibling of a target sorted ahead of it, park just that sibling too.
+                if card is not None and int(card.id) not in targets and int(getattr(card, "nid", -1)) in exclude_nids:
+                    sib_id = int(card.id)
+                    if parking.park(sib_id, int(card.queue)):
+                        self._spotlight_card_ids.add(sib_id)
+                        result = original(*args, **kwargs)
+                        card = reviewer.card
+                if card is not None and int(card.id) in targets:
+                    return result
+            except Exception:
+                logger.exception("Spotlight parking failed for mode=%s", priority_mode)
+
+        # Target could not be surfaced (e.g. daily limit reached or deck mismatch): clean up spotlight.
+        self._release_spotlight()
+        if priority_mode == "resolve":
+            self._resolve_card_ids = None
+            self.sync_local_queue_parking()
+            reviewer.card = None
+            reviewer._v3 = None
+            tooltip("No snoozed card is eligible at the front of Anki's queue (check deck daily limits).")
+            return None
+        return original(*args, **kwargs)
 
     # --- UI Widgets Setup ---
 
@@ -649,6 +761,7 @@ class SnoozeController:
             if not self._resolve_card_ids:
                 self._resolve_card_ids = None
                 tooltip("All snoozed cards in this pass resolved.")
+        self._release_spotlight()
 
     def on_reviewer_will_end(self) -> None:
         if self._return_banner:
@@ -665,6 +778,7 @@ class SnoozeController:
         self._presentation_card_id = None
         self._return_once_card_id = None
         self._clear_front_layout()
+        self._release_spotlight()
         self.sync_local_queue_parking()
         try:
             self._end_current_session("normal")

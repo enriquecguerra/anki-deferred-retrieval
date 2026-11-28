@@ -57,6 +57,9 @@ class _MockDB:
     def first(self, sql: str, *args):
         return self.conn.execute(sql, args).fetchone()
 
+    def execute(self, sql: str, *args):
+        self.conn.execute(sql, args)
+
 
 class _MockCol:
     def __init__(self) -> None:
@@ -237,6 +240,51 @@ class TestDeferredRetrievalCore(unittest.TestCase):
             self.assertEqual(migrated.parking_records(), {})
         finally:
             migrated.close()
+
+    def test_spotlight_parking_and_batch_release(self) -> None:
+        db = _MockDB()
+        self.addCleanup(db.conn.close)
+        # 501: target card (note 50); 502: sibling of target (note 50);
+        # 503: competing new card; 504: competing review card due today;
+        # 505: future review card (due=99 > today=10); 506: genuine sibling burial (-2)
+        db.conn.executescript(
+            "ALTER TABLE cards ADD COLUMN usn INTEGER DEFAULT 0;"
+            "ALTER TABLE cards ADD COLUMN ivl INTEGER DEFAULT 10;"
+            "INSERT INTO cards VALUES (501, 50, 1, 0, 2, 2, 100, 1, 5, 0, 10);"
+            "INSERT INTO cards VALUES (502, 50, 1, 0, 0, 0, 100, 0, 1, 0, 0);"
+            "INSERT INTO cards VALUES (503, 51, 1, 0, 0, 0, 100, 0, 2, 0, 0);"
+            "INSERT INTO cards VALUES (504, 52, 1, 0, 2, 2, 100, 3, 8, 0, 10);"
+            "INSERT INTO cards VALUES (505, 53, 1, 0, 2, 2, 100, 3, 99, 0, 10);"
+            "INSERT INTO cards VALUES (506, 54, 1, 0, 2, -2, 100, 3, 4, 0, 10);"
+        )
+
+        qp = parking.QueueParking(self.store, db)
+        parked = qp.park_spotlight(
+            deck_ids=[1],
+            keep_card_ids={501},
+            exclude_note_ids={50},
+            today=10,
+            cutoff=2000,
+        )
+        # Only 503 and 504 should be spotlight-parked (501 kept, 502 excluded sibling, 505 future, 506 already -2)
+        self.assertEqual(sorted(parked), [503, 504])
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 501")[0], 2)
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 502")[0], 0)
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 503")[0], -2)
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 504")[0], -2)
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 505")[0], 2)
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 506")[0], -2)
+
+        # Simulate crash & reopen: release_many restores 503 and 504, leaves 506 untouched
+        path = self.store.db_path
+        self.store.close()
+        self.store = storage.SnoozeStore(path, native_profile_id="test_profile")
+        failed = parking.QueueParking(self.store, db).release_many(self.store.parking_records())
+        self.assertEqual(failed, [])
+        self.assertEqual(self.store.parking_records(), {})
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 503")[0], 0)
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 504")[0], 2)
+        self.assertEqual(db.first("SELECT queue FROM cards WHERE id = 506")[0], -2)
 
     def test_queue_overlay_and_synthetic_sibling_holds(self) -> None:
         # Card 101 (note 10) snoozed until t=5000 with bury_reviews=True
