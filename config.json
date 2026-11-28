@@ -1,0 +1,5 @@
+{
+    "shortcut_manual_snooze": "w",
+    "tools_menu_label": "Deferred Retrieval (Snooze)",
+    "max_fetch_limit": 500
+}
