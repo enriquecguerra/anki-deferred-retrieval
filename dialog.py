@@ -8,6 +8,7 @@ from aqt.qt import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -29,6 +30,7 @@ from aqt.utils import showInfo, showWarning, tooltip
 from .models import (
     EligibilityMask,
     MAX_DELAY_SECS,
+    MAX_SNOOZE_CAP,
     MIN_DELAY_SECS,
     PresetPolicy,
 )
@@ -37,7 +39,7 @@ from .storage import now_utc_ms
 
 
 def _format_remaining(resume_ts_ms: int, now_ms: int) -> str:
-    diff_s = (resume_ts_ms - now_ms) // 1000
+    diff_s = (resume_ts_ms - now_ms + 999) // 1000
     if diff_s <= 0:
         return "Ready (waiting for normal eligibility)"
     mins, secs = divmod(diff_s, 60)
@@ -86,7 +88,9 @@ class DeferredRetrievalDialog(QDialog):
         form = QFormLayout(trig_group)
 
         delay_row = QHBoxLayout()
-        self.spin_delay = QSpinBox()
+        self.spin_delay = QDoubleSpinBox()
+        self._delay_multiplier = 1
+        self.spin_delay.setDecimals(0)
         self.spin_delay.setRange(MIN_DELAY_SECS, MAX_DELAY_SECS)
         self.spin_delay.setMinimumWidth(110)
         self.combo_delay_unit = QComboBox()
@@ -100,7 +104,7 @@ class DeferredRetrievalDialog(QDialog):
         form.addRow("Deferral duration (default 30 min):", delay_row)
 
         self.spin_overall_cap = QSpinBox()
-        self.spin_overall_cap.setRange(0, 999)
+        self.spin_overall_cap.setRange(0, MAX_SNOOZE_CAP)
         self.spin_overall_cap.setMinimumWidth(110)
         form.addRow("Snooze cap per cycle:", self.spin_overall_cap)
         cap_note = QLabel("A cap of 0 means unlimited.")
@@ -165,31 +169,28 @@ class DeferredRetrievalDialog(QDialog):
 
         self.tabs.addTab(tab, "Settings")
 
-    def _on_delay_unit_changed(self) -> None:
-        mult = int(self.combo_delay_unit.currentData() or 1)
-        min_val = max(1, (MIN_DELAY_SECS + mult - 1) // mult)
-        max_val = max(min_val, MAX_DELAY_SECS // mult)
-        cur = self.spin_delay.value()
-        self.spin_delay.setRange(min_val, max_val)
-        self.spin_delay.setValue(max(min_val, min(max_val, cur)))
+    def _on_delay_unit_changed(self, _index: int = 0) -> None:
+        seconds = self._get_delay_seconds()
+        self._delay_multiplier = int(self.combo_delay_unit.currentData())
+        mult = self._delay_multiplier
+        # Four decimal places in hours preserve integer seconds on conversion back.
+        self.spin_delay.setDecimals(0 if mult == 1 else 4)
+        self.spin_delay.setRange(MIN_DELAY_SECS / mult, MAX_DELAY_SECS / mult)
+        self.spin_delay.setValue(seconds / mult)
 
     def _set_delay_seconds(self, secs: int) -> None:
         if secs >= 3600 and secs % 3600 == 0:
-            unit_idx, val = 2, secs // 3600
+            unit_idx = 2
         elif secs >= 60 and secs % 60 == 0:
-            unit_idx, val = 1, secs // 60
+            unit_idx = 1
         else:
-            unit_idx, val = 0, secs
-        self.combo_delay_unit.blockSignals(True)
+            unit_idx = 0
         self.combo_delay_unit.setCurrentIndex(unit_idx)
-        self.combo_delay_unit.blockSignals(False)
-        self._on_delay_unit_changed()
-        self.spin_delay.setValue(val)
+        self.spin_delay.setValue(secs / self._delay_multiplier)
 
     def _get_delay_seconds(self) -> int:
-        mult = int(self.combo_delay_unit.currentData() or 1)
-        secs = self.spin_delay.value() * mult
-        return max(MIN_DELAY_SECS, min(MAX_DELAY_SECS, secs))
+        seconds = round(self.spin_delay.value() * self._delay_multiplier)
+        return max(MIN_DELAY_SECS, min(MAX_DELAY_SECS, seconds))
 
     def _load_global_settings(self) -> None:
         if self.controller.store:
@@ -264,6 +265,9 @@ class DeferredRetrievalDialog(QDialog):
         if not self.controller.store:
             return
         cycles = self.controller.store.list_active_cycles()
+        owned_event_cycles = {
+            claim.cycle_uuid for claim in self.controller.store.list_native_buries()
+        }
         now_ms = now_utc_ms()
         self.table.setRowCount(len(cycles))
         for row_idx, c in enumerate(cycles):
@@ -286,7 +290,11 @@ class DeferredRetrievalDialog(QDialog):
             self.table.setItem(row_idx, 1, QTableWidgetItem(deck_name))
             self.table.setItem(row_idx, 2, QTableWidgetItem(trig))
             self.table.setItem(row_idx, 3, QTableWidgetItem(str(c.snooze_count)))
-            self.table.setItem(row_idx, 4, QTableWidgetItem(_format_remaining(c.scheduled_resume_ts, now_ms)))
+            status = (
+                _format_remaining(c.scheduled_resume_ts, now_ms)
+                if c.cycle_uuid in owned_event_cycles else "Released or managed by Anki"
+            )
+            self.table.setItem(row_idx, 4, QTableWidgetItem(status))
             self.table.setItem(row_idx, 5, QTableWidgetItem("Again / Hard" if c.restrict_grades else "All"))
 
     def _on_resolve_now(self) -> None:
@@ -295,21 +303,15 @@ class DeferredRetrievalDialog(QDialog):
             self.accept()
 
     def _on_undo_latest(self) -> None:
-        self.controller.undo_latest_snooze()
-        self._refresh_active_table()
-        self._refresh_stats()
+        if self.controller.undo_latest_snooze():
+            self.accept()
 
     def _on_cancel_selected(self) -> None:
         if not self.controller.store:
             return
-        rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
-        cancelled = 0
-        for r in rows:
-            item = self.table.item(r, 0)
-            if item:
-                cycle_uuid = item.data(1000)
-                if cycle_uuid and self.controller.cancel_snooze(str(cycle_uuid)):
-                    cancelled += 1
+        rows = self.table.selectionModel().selectedRows(0)
+        requested = [index.data(1000) for index in rows if index.data(1000)]
+        cancelled = self.controller.cancel_snoozes(requested)
         if cancelled:
             tooltip(f"Cancelled {cancelled} snooze(s).")
         self._refresh_active_table()
@@ -319,7 +321,7 @@ class DeferredRetrievalDialog(QDialog):
         if not self.controller.store:
             return
         cycles = self.controller.store.list_active_cycles()
-        count = sum(self.controller.cancel_snooze(c.cycle_uuid) for c in cycles)
+        count = self.controller.cancel_snoozes([c.cycle_uuid for c in cycles])
         tooltip(f"Cancelled {count} active snooze(s).")
         self._refresh_active_table()
         self._refresh_stats()
