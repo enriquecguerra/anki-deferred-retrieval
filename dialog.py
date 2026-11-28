@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 from aqt import mw
 from aqt.qt import (
@@ -26,7 +25,6 @@ from aqt.qt import (
 )
 from aqt.utils import showInfo, showWarning, tooltip
 
-from .engine import reconcile_with_collection
 from .models import (
     EligibilityMask,
     MAX_DELAY_SECS,
@@ -154,8 +152,8 @@ class DeferredRetrievalDialog(QDialog):
             self.m_rev.setChecked(policy.manual_eligibility.review)
             self.m_relearn.setChecked(policy.manual_eligibility.relearning)
             self.chk_restrict_manual.setChecked(policy.restrict_grades_manual)
-        shortcut = str(self.controller.config.get("shortcut_manual_snooze", "w")).strip() or "w"
-        self.key_snooze.setKeySequence(QKeySequence(shortcut))
+        shortcut = str(self.controller.config.get("shortcut_manual_snooze", "w"))
+        self.key_snooze.setKeySequence(QKeySequence.fromString(shortcut, QKeySequence.SequenceFormat.PortableText))
 
     def _save_global_settings(self) -> None:
         if not self.controller.store:
@@ -174,9 +172,10 @@ class DeferredRetrievalDialog(QDialog):
             restrict_grades_manual=self.chk_restrict_manual.isChecked(),
         )
         ver = self.controller.save_global_policy(policy)
-        seq = self.key_snooze.keySequence().toString().strip()
-        if seq:
-            self.controller.update_snooze_shortcut(seq)
+        seq = self.key_snooze.keySequence().toString(QKeySequence.SequenceFormat.PortableText)
+        if not self.controller.update_snooze_shortcut(seq):
+            showWarning("Snooze policy was saved. The keyboard shortcut could not be updated.")
+            return
         self.controller.refresh_current_front()
         tooltip(f"Saved global Snooze settings (v{ver})")
 
@@ -260,11 +259,9 @@ class DeferredRetrievalDialog(QDialog):
             item = self.table.item(r, 0)
             if item:
                 cycle_uuid = item.data(1000)
-                if cycle_uuid and self.controller.store.cancel_cycle(str(cycle_uuid), session_uuid=self.controller.session_uuid):
+                if cycle_uuid and self.controller.cancel_snooze(str(cycle_uuid)):
                     cancelled += 1
         if cancelled:
-            self.controller.unpark_all_snoozed_cards()
-            self.controller.sync_local_queue_parking()
             tooltip(f"Cancelled {cancelled} snooze(s).")
         self._refresh_active_table()
         self._refresh_stats()
@@ -273,16 +270,14 @@ class DeferredRetrievalDialog(QDialog):
         if not self.controller.store:
             return
         cycles = self.controller.store.list_active_cycles()
-        for c in cycles:
-            self.controller._unpark_card_in_db(c.card_id, c.card_queue_at_snooze)
-            self.controller.store.cancel_cycle(c.cycle_uuid, session_uuid=self.controller.session_uuid, reason="user_cancel_all")
-        tooltip(f"Cancelled {len(cycles)} active snooze(s).")
+        count = sum(self.controller.cancel_snooze(c.cycle_uuid) for c in cycles)
+        tooltip(f"Cancelled {count} active snooze(s).")
         self._refresh_active_table()
         self._refresh_stats()
 
     def _on_reconcile(self) -> None:
-        if self.controller.store and mw and mw.col:
-            res = reconcile_with_collection(self.controller.store, mw.col, session_uuid=self.controller.session_uuid)
+        res = self.controller.reconcile()
+        if res is not None:
             tooltip(f"Reconciled: {res}")
         self._refresh_active_table()
         self._refresh_stats()
@@ -299,7 +294,7 @@ class DeferredRetrievalDialog(QDialog):
         layout.addWidget(self.db_path_label)
         layout.addWidget(self.stats_label)
 
-        self.chk_pseudo = QCheckBox("Pseudonymize card, note, deck, and device IDs (recommended for analytics exports)")
+        self.chk_pseudo = QCheckBox("Pseudonymize identifiers in CSV and JSONL")
         self.chk_pseudo.setChecked(True)
         layout.addWidget(self.chk_pseudo)
 
@@ -315,10 +310,8 @@ class DeferredRetrievalDialog(QDialog):
         layout.addLayout(btn_row)
 
         note = QLabel(
-            "Your snoozed cards and snooze history are saved locally on this device so you can view or export them "
-            "anytime without changing your Anki cards or review history. Undone snoozes are removed completely. "
-            "Because this log isn't synced across devices or included in Anki backups, use Export SQLite Snapshot "
-            "whenever you want a backup copy."
+            "SQLite snapshots contain raw data. CSV and JSONL pseudonymization uses fresh identifiers per export "
+            "and retains timestamps and review details. Snooze history is local to this Anki profile."
         )
         note.setWordWrap(True)
         layout.addWidget(note)

@@ -14,7 +14,10 @@ def _open_dialog() -> None:
     if _controller is None:
         return
     dlg = DeferredRetrievalDialog(_controller, parent=mw)
-    dlg.exec()
+    try:
+        dlg.exec()
+    finally:
+        dlg.deleteLater()
 
 
 def _insert_tools_action_in_addons_section(action: QAction) -> None:
@@ -22,6 +25,8 @@ def _insert_tools_action_in_addons_section(action: QAction) -> None:
     if mw is None or not hasattr(mw, "form") or not hasattr(mw.form, "menuTools"):
         return
     menu = mw.form.menuTools
+    if action in menu.actions():
+        menu.removeAction(action)
     actions = menu.actions()
 
     # Locate the built-in Preferences item, then the separator that begins the add-ons section
@@ -67,6 +72,8 @@ def _init_addon() -> None:
     _tools_action = QAction(label, mw)
     _tools_action.triggered.connect(_open_dialog)
     _insert_tools_action_in_addons_section(_tools_action)
+    # Reposition after other add-ons have registered their actions.
+    mw.form.menuTools.aboutToShow.connect(lambda: _insert_tools_action_in_addons_section(_tools_action))
 
 
 _init_addon()

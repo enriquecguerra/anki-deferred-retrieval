@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from pathlib import Path
 from typing import Any
 
+from anki.utils import version_with_build
 from aqt import gui_hooks, mw
 from aqt.qt import (
     QFrame,
@@ -20,12 +22,11 @@ from .engine import (
     compute_card_hash,
     compute_history_hash,
     extract_bury_policy_from_deck_config,
-    filter_candidate_cards,
-    get_effective_preset_id,
     next_expiry_ms,
     reconcile_with_collection,
 )
 from .models import PresetPolicy
+from .parking import QueueParking
 from .storage import ActiveCycle, SnoozeStore, now_utc_ms
 
 logger = logging.getLogger("deferred_retrieval_snooze")
@@ -74,25 +75,24 @@ class SnoozeController:
         # Per-presentation state
         self._presentation_uuid: str | None = None
         self._presentation_card_id: int | None = None
-        self._presentation_side: str = ""
         self._presentation_action_locked: bool = False
 
         # Undo & Resolve Now state
-        self._last_snoozed_cycle_uuid: str | None = None
-        self._last_snoozed_card_id: int | None = None
-        self._last_snoozed_col_mod: int | None = None
-        self._orig_on_undo: Any = None
+        # cycle UUID, event UUID, card ID, selected deck ID, collection mod
+        self._undo_target: tuple[str, str, int, int, int] | None = None
+        self._undo_action_connected = False
+        self._return_once_card_id: int | None = None
         self._resolve_card_ids: set[int] | None = None
-        self._resolve_scope_deck_id: int | None = None
 
         # Expiry timer & banner
         self._expiry_qt_timer: QTimer | None = None
         self._return_banner: SnoozeReturnBanner | None = None
 
-        # Scheduler patch originals
-        self._patched_sched_class: Any = None
-        self._orig_get_queued_cards: Any = None
-        self._orig_get_queued_cards_without_states: Any = None
+        self._syncing = False
+        self._temporarily_closed = False
+        self._closing = False
+        self._recovery_failed = False
+        self._queue_wrapper: tuple[Any, Any, Any] | None = None
 
     # --- Lifecycle & Hooks ---
 
@@ -102,210 +102,298 @@ class SnoozeController:
         if hasattr(gui_hooks, "sync_will_start"):
             gui_hooks.sync_will_start.append(self.on_sync_will_start)
         gui_hooks.sync_did_finish.append(self.on_sync_did_finish)
+        if hasattr(gui_hooks, "collection_will_temporarily_close"):
+            gui_hooks.collection_will_temporarily_close.append(self.on_collection_will_close)
+            gui_hooks.collection_did_temporarily_close.append(self.on_collection_reopened)
         gui_hooks.reviewer_did_show_question.append(self.on_show_question)
         gui_hooks.reviewer_did_show_answer.append(self.on_show_answer)
         gui_hooks.reviewer_will_init_answer_buttons.append(self.on_will_init_answer_buttons)
         gui_hooks.reviewer_will_answer_card.append(self.on_will_answer_card)
         gui_hooks.reviewer_did_answer_card.append(self.on_did_answer_card)
         gui_hooks.reviewer_will_end.append(self.on_reviewer_will_end)
-        gui_hooks.webview_will_set_content.append(self.on_webview_will_set_content)
         gui_hooks.webview_did_receive_js_message.append(self.on_js_message)
         gui_hooks.state_shortcuts_will_change.append(self.on_shortcuts_will_change)
         if hasattr(gui_hooks, "overview_did_refresh"):
             gui_hooks.overview_did_refresh.append(self.on_overview_did_refresh)
         self._install_undo_hook()
+        gui_hooks.operation_did_execute.append(self._on_collection_operation)
+        if hasattr(gui_hooks, "undo_state_did_change"):
+            gui_hooks.undo_state_did_change.append(self._on_undo_state_change)
+        if mw:
+            mw.web.loadFinished.connect(self._on_overview_loaded)
+            self._guard_boundary("_sync_collection_and_media")
+            self._guard_boundary("unloadProfile")
 
     def _install_undo_hook(self) -> None:
-        if mw is None or self._orig_on_undo is not None or not hasattr(mw, "onUndo"):
+        if not mw:
             return
-        self._orig_on_undo = mw.onUndo
-        controller = self
+        original_undo = getattr(mw, "undo", None)
+        original_alias = getattr(mw, "onUndo", None)
+        action = getattr(mw.form, "actionUndo", None)
+        if original_undo is not None and action is not None:
+            # Anki connects the original bound method before loading add-ons.
+            # Remove only that connection, preserving unrelated add-on slots.
+            for original in (original_undo, original_alias):
+                if original is None:
+                    continue
+                try:
+                    action.triggered.disconnect(original)
+                except (TypeError, RuntimeError):
+                    continue
+                action.triggered.connect(self._wrap_undo(original))
+                self._undo_action_connected = True
+                break
+            if not self._undo_action_connected:
+                logger.warning("Could not identify the existing Undo action connection.")
+        if original_undo is not None:
+            mw.undo = self._wrap_undo(original_undo)
+        if original_alias is not None:
+            mw.onUndo = self._wrap_undo(original_alias)
 
-        def _wrapped_on_undo(*args: Any, **kwargs: Any) -> Any:
-            if controller._try_intercept_native_undo():
+    def _wrap_undo(self, original: Any) -> Any:
+        def undo(*args: Any, **kwargs: Any) -> Any:
+            if self._try_intercept_native_undo():
                 return None
-            return controller._orig_on_undo(*args, **kwargs)
+            return original(*args, **kwargs)
+        return undo
 
-        mw.onUndo = _wrapped_on_undo  # type: ignore[method-assign]
+    def _on_undo_state_change(self, _info: Any) -> None:
+        if self._undo_action_connected and self._undo_target is not None and mw:
+            mw.form.actionUndo.setEnabled(True)
+            mw.form.actionUndo.setText("Undo Snooze")
+
+    def _on_collection_operation(self, changes: Any, _initiator: Any) -> None:
+        if self._undo_target is not None and mw and mw.col and mw.col.op_made_changes(changes):
+            self._clear_undo_target()
+
+    def _clear_undo_target(self) -> None:
+        if self._undo_target is not None:
+            self._undo_target = None
+            if mw and mw.col:
+                mw.update_undo_actions()
 
     def _try_intercept_native_undo(self) -> bool:
-        """If the most recent action was a Snooze (no newer Anki collection change), undo the Snooze cleanly."""
-        if not self.store or not self._last_snoozed_cycle_uuid or not mw or not mw.col:
+        if not self.store or self._undo_target is None or not mw or not mw.col:
             return False
-        if mw.state not in ("review", "overview", "deckBrowser"):
+        if self._syncing or self._closing or mw.state not in ("review", "overview", "deckBrowser"):
             return False
+        if mw.state == "review" and mw.reviewer.state == "transition":
+            return True
         try:
-            current_mod = int(mw.col.mod)
+            current = (int(mw.col.decks.selected()), int(mw.col.mod))
         except Exception:
-            current_mod = None
-        # Only intercept if no native Anki review/edit mutated col.mod after the snooze
-        if self._last_snoozed_col_mod is not None and current_mod is not None and current_mod != self._last_snoozed_col_mod:
-            self._last_snoozed_cycle_uuid = None
-            self._last_snoozed_col_mod = None
+            logger.exception("Could not read Snooze Undo context.")
+            tooltip("Could not verify Snooze Undo. Try again.")
+            return True
+        if current != self._undo_target[3:]:
+            self._clear_undo_target()
             return False
-        return self.undo_latest_snooze()
+        # A failed sidecar Undo must not fall through to native collection Undo.
+        self.undo_latest_snooze()
+        return True
+
+    def _guard_boundary(self, name: str) -> None:
+        original = getattr(mw, name, None)
+        if original is None:
+            return
+
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            if self.store and not self.unpark_all_snoozed_cards():
+                tooltip("Could not restore Snooze queues. Resolve the parking error and try again.")
+                return None
+            return original(*args, **kwargs)
+
+        setattr(mw, name, guarded)
 
     def on_profile_did_open(self) -> None:
         if not mw or not mw.pm or not mw.col:
             return
+        self._closing = False
+        self._syncing = False
+        self._temporarily_closed = False
+        self._recovery_failed = False
         profile_dir = Path(mw.pm.profileFolder())
         db_path = profile_dir / "snooze_log.sqlite"
-        app_build = str(getattr(mw, "app_version", "desktop-26.09.4"))
-        self.store = SnoozeStore(db_path=db_path, native_profile_id=str(profile_dir), app_build=app_build)
-        self.store.recover_open_sessions()
-        reconcile_with_collection(self.store, mw.col)
-        self.sync_local_queue_parking()
-        self._install_scheduler_overlay()
+        try:
+            self.store = SnoozeStore(db_path=db_path, native_profile_id=str(profile_dir), app_build=version_with_build())
+            self.store.recover_open_sessions()
+            if not self.unpark_all_snoozed_cards():
+                self._recovery_failed = True
+                tooltip("Snooze recovery needs attention. Check the Anki log for card IDs.")
+            else:
+                self.reconcile(repark=False)
+        except Exception:
+            self._recovery_failed = True
+            logger.exception("Could not initialize Snooze.")
+            tooltip("Snooze could not open its local database.")
+        self._install_reviewer_queue_guard()
         self._ensure_ui_widgets()
+        if self._can_manage_queue():
+            self.sync_local_queue_parking()
+            self._arm_next_expiry_wakeup()
 
     def on_profile_will_close(self) -> None:
+        self._closing = True
+        self._stop_ui_activity()
         self.unpark_all_snoozed_cards()
-        self._end_current_session("profile_close")
-        self._uninstall_scheduler_overlay()
+        self._uninstall_reviewer_queue_guard()
         if self.store is not None:
-            self.store.close()
-            self.store = None
+            try:
+                self._end_current_session("profile_close")
+            except Exception:
+                logger.exception("Could not close the Snooze session.")
+            finally:
+                self.store.close()
+                self.store = None
+                self.session_uuid = None
 
     def on_sync_will_start(self) -> None:
+        self._syncing = True
+        self._stop_ui_activity()
         self.unpark_all_snoozed_cards()
 
     def on_sync_did_finish(self) -> None:
-        if self.store and mw and mw.col:
-            reconcile_with_collection(self.store, mw.col, session_uuid=self.session_uuid)
-            self.sync_local_queue_parking()
+        self._syncing = False
+        if not self._closing and self.store is not None:
+            self.reconcile()
 
-    # --- Local Non-Syncing Queue Parking (keeps Rust V3 top-of-queue consistent without mutating usn/mod/due/revlog) ---
+    def on_collection_will_close(self, col: Any) -> None:
+        if mw and col is mw.col:
+            self._temporarily_closed = True
+            self._stop_ui_activity()
+            self.unpark_all_snoozed_cards()
 
-    def _park_card_in_db(self, card_id: int) -> bool:
-        if not mw or not mw.col:
+    def on_collection_reopened(self, col: Any) -> None:
+        if mw and col is mw.col:
+            self._temporarily_closed = False
+            self.reconcile()
+
+    def _stop_ui_activity(self) -> None:
+        self._clear_undo_target()
+        self._resolve_card_ids = None
+        self._return_once_card_id = None
+        self._presentation_uuid = None
+        self._presentation_card_id = None
+        self._clear_front_layout()
+        if self._expiry_qt_timer is not None:
+            self._expiry_qt_timer.stop()
+        if self._return_banner is not None:
+            self._return_banner.hide()
+
+    def unpark_all_snoozed_cards(self) -> bool:
+        if self.store is None:
+            return True
+        if not mw or not mw.col or mw.col.db is None:
             return False
         try:
-            row = mw.col.db.first("SELECT queue FROM cards WHERE id = ?", int(card_id))
-            if not row or int(row[0]) < 0:
-                return False
-            mw.col.db.execute("UPDATE cards SET queue = -2 WHERE id = ? AND queue >= 0", int(card_id))
-            return True
+            parking = QueueParking(self.store, mw.col.db)
+            failed = [
+                cid for cid, (queue, fingerprint) in self.store.parking_records().items()
+                if not parking.release(cid, queue, fingerprint)
+            ]
+            if failed:
+                logger.error("Ambiguous native sibling-bury or Snooze park for cards %s", failed)
+            return not failed
         except Exception:
+            logger.exception("Could not restore Snooze queue parking.")
             return False
 
-    def _unpark_card_in_db(self, card_id: int, orig_queue: int) -> bool:
-        if not mw or not mw.col:
-            return False
-        try:
-            row = mw.col.db.first("SELECT queue FROM cards WHERE id = ?", int(card_id))
-            if not row or int(row[0]) != -2:
-                return False
-            mw.col.db.execute("UPDATE cards SET queue = ? WHERE id = ? AND queue = -2", int(orig_queue), int(card_id))
-            return True
-        except Exception:
-            return False
+    def _release_card(self, card_id: int) -> bool:
+        record = self.store.parking_record(card_id)
+        return record is None or QueueParking(self.store, mw.col.db).release(card_id, *record)
 
-    def unpark_all_snoozed_cards(self) -> int:
-        """Restore any locally parked (-2) snoozed cards to their exact original queue (e.g. before sync/close)."""
-        if not self.store or not mw or not mw.col:
-            return 0
-        restored = 0
-        for c in self.store.list_active_cycles():
-            if self._unpark_card_in_db(c.card_id, c.card_queue_at_snooze):
-                restored += 1
-        return restored
+    def _can_manage_queue(self) -> bool:
+        return bool(
+            self.store and mw and mw.col
+            and not (self._syncing or self._temporarily_closed or self._closing or self._recovery_failed)
+        )
 
     def sync_local_queue_parking(self) -> bool:
-        """Park active unexpired snoozed cards (not in Resolve Now pass) and unpark expired/resolved ones."""
-        if not self.store or not mw or not mw.col:
+        """Reconcile journal-owned parks with the current sidecar holds."""
+        if not self._can_manage_queue():
             return False
-        now_ms = now_utc_ms()
-        changed = False
-        for c in self.store.list_active_cycles():
-            in_resolve = self._resolve_card_ids is not None and c.card_id in self._resolve_card_ids
-            if in_resolve or now_ms >= c.scheduled_resume_ts:
-                if self._unpark_card_in_db(c.card_id, c.card_queue_at_snooze):
-                    changed = True
-            else:
-                if self._park_card_in_db(c.card_id):
-                    changed = True
-        return changed
+        try:
+            parking = QueueParking(self.store, mw.col.db)
+            records = self.store.parking_records()
+            now = now_utc_ms()
+            desired = {
+                c.card_id: c for c in self.store.list_active_cycles()
+                if now < c.scheduled_resume_ts
+                and c.card_id != self._return_once_card_id
+                and (self._resolve_card_ids is None or c.card_id not in self._resolve_card_ids)
+            }
+            for cid, (queue, fingerprint) in records.items():
+                if cid not in desired and not parking.release(cid, queue, fingerprint):
+                    raise RuntimeError(f"Could not restore parked card {cid}")
+            for cid, cycle in desired.items():
+                if cid not in records:
+                    parking.park(cid, cycle.card_queue_at_snooze, (
+                        cycle.note_id, cycle.deck_id, cycle.original_deck_id,
+                        cycle.card_type_at_snooze, cycle.reps_at_snooze, cycle.due_at_snooze,
+                    ))
+            return True
+        except Exception:
+            logger.exception("Could not update Snooze queue parking.")
+            self._recovery_failed = not self.unpark_all_snoozed_cards()
+            return False
 
-    # --- Scheduler Queue Overlay ---
+    def reconcile(self, *, repark: bool = True) -> dict[str, int] | None:
+        if not self.store or not mw or not mw.col:
+            return None
+        if self._syncing or self._temporarily_closed or self._closing:
+            return None
+        if mw.state == "review" and mw.reviewer.state == "transition":
+            tooltip("Wait for the current answer to finish before reconciling.")
+            return None
+        if not self.unpark_all_snoozed_cards():
+            self._recovery_failed = True
+            tooltip("Could not restore Snooze queues for reconciliation.")
+            return None
+        try:
+            results = reconcile_with_collection(self.store, mw.col, session_uuid=self.session_uuid)
+        except Exception:
+            self._recovery_failed = True
+            logger.exception("Could not reconcile Snooze cycles.")
+            return None
+        self._recovery_failed = False
+        if repark:
+            self.sync_local_queue_parking()
+        self._arm_next_expiry_wakeup()
+        return results
 
-    def _install_scheduler_overlay(self) -> None:
-        if not mw or not mw.col or not hasattr(mw.col, "sched"):
+    def _install_reviewer_queue_guard(self) -> None:
+        reviewer = mw.reviewer
+        original = getattr(reviewer, "_get_next_v3_card", None)
+        if original is None:
+            self._recovery_failed = True
             return
-        sched_cls = type(mw.col.sched)
-        if self._patched_sched_class is sched_cls:
-            return
-        if not hasattr(sched_cls, "get_queued_cards"):
-            logger.warning("Scheduler %s lacks get_queued_cards; overlay disabled.", sched_cls)
-            return
 
-        controller = self
-        self._patched_sched_class = sched_cls
-        self._orig_get_queued_cards = sched_cls.get_queued_cards
-        self._orig_get_queued_cards_without_states = getattr(sched_cls, "get_queued_cards_without_states", None)
+        def next_native_card(*args: Any, **kwargs: Any) -> Any:
+            if self._queue_wrapper is None or self._queue_wrapper[2] is not next_native_card:
+                return original(*args, **kwargs)
+            if self._can_manage_queue() and not self.sync_local_queue_parking():
+                tooltip("Snooze queue update failed. Review stopped.")
+                return None
+            result = original(*args, **kwargs)
+            if self._resolve_card_ids is not None:
+                card = reviewer.card
+                if card is None or int(card.id) not in self._resolve_card_ids:
+                    self._resolve_card_ids = None
+                    self.sync_local_queue_parking()
+                    reviewer.card = None
+                    reviewer._v3 = None
+                    tooltip("No snoozed card is at the front of Anki's queue. Continue normal study first.")
+            return result
 
-        def wrapped_get_queued_cards(sched_self: Any, fetch_limit: int = 1, intraday_learning_only: bool = False) -> Any:
-            return controller._filtered_queue_call(
-                controller._orig_get_queued_cards, sched_self, fetch_limit, intraday_learning_only
-            )
+        self._queue_wrapper = (reviewer, original, next_native_card)
+        reviewer._get_next_v3_card = next_native_card
 
-        sched_cls.get_queued_cards = wrapped_get_queued_cards
-
-        if self._orig_get_queued_cards_without_states is not None:
-            def wrapped_without_states(sched_self: Any, fetch_limit: int = 1, intraday_learning_only: bool = False) -> Any:
-                return controller._filtered_queue_call(
-                    controller._orig_get_queued_cards_without_states, sched_self, fetch_limit, intraday_learning_only
-                )
-
-            sched_cls.get_queued_cards_without_states = wrapped_without_states
-
-    def _uninstall_scheduler_overlay(self) -> None:
-        if self._patched_sched_class is not None:
-            if self._orig_get_queued_cards is not None:
-                self._patched_sched_class.get_queued_cards = self._orig_get_queued_cards
-            if self._orig_get_queued_cards_without_states is not None:
-                self._patched_sched_class.get_queued_cards_without_states = self._orig_get_queued_cards_without_states
-        self._patched_sched_class = None
-        self._orig_get_queued_cards = None
-        self._orig_get_queued_cards_without_states = None
-
-    def _filtered_queue_call(
-        self,
-        orig_fn: Any,
-        sched_self: Any,
-        fetch_limit: int,
-        intraday_learning_only: bool,
-    ) -> Any:
-        if not self.store:
-            return orig_fn(sched_self, fetch_limit=fetch_limit, intraday_learning_only=intraday_learning_only)
-        active = self.store.list_active_cycles()
-        if not active and self._resolve_card_ids is None:
-            return orig_fn(sched_self, fetch_limit=fetch_limit, intraday_learning_only=intraday_learning_only)
-
-        # Ensure Rust's own SQLite queue reflects active vs expired/resolved snoozes
-        # so the top card returned by Rust matches what the reviewer answers.
-        self.sync_local_queue_parking()
-
-        if self._resolve_card_ids is None:
-            return orig_fn(sched_self, fetch_limit=fetch_limit, intraday_learning_only=intraday_learning_only)
-
-        max_fetch = int(self.config.get("max_fetch_limit", 500))
-        expanded = min(max_fetch, max(fetch_limit, len(active) + 60))
-        output = orig_fn(sched_self, fetch_limit=expanded, intraday_learning_only=intraday_learning_only)
-        if not getattr(output, "cards", None):
-            return output
-
-        now_ms = now_utc_ms()
-        filtered = filter_candidate_cards(
-            list(output.cards),
-            active_cycles=active,
-            now_ms=now_ms,
-            get_card_fields=lambda qc: (int(qc.card.id), int(qc.card.note_id), int(qc.card.ctype), int(qc.card.queue)),
-            resolve_card_ids=self._resolve_card_ids,
-        )
-        # Mutate protobuf repeated field in place while preserving remaining output fields
-        del output.cards[:]
-        output.cards.extend(filtered[: max(1, fetch_limit)])
-        return output
+    def _uninstall_reviewer_queue_guard(self) -> None:
+        if self._queue_wrapper is not None:
+            reviewer, original, installed = self._queue_wrapper
+            if reviewer._get_next_v3_card is installed:
+                reviewer._get_next_v3_card = original
+            self._queue_wrapper = None
 
     # --- UI Widgets Setup ---
 
@@ -346,43 +434,50 @@ class SnoozeController:
             return 1
         return self.store.save_preset_policy(GLOBAL_POLICY_ID, policy)
 
-    def update_snooze_shortcut(self, key_seq: str) -> None:
-        self.config["shortcut_manual_snooze"] = key_seq
-        if mw and self.addon_module_name:
+    def update_snooze_shortcut(self, key_seq: str) -> bool:
+        if key_seq == self.config.get("shortcut_manual_snooze", "w"):
+            return True
+        updated = dict(self.config, shortcut_manual_snooze=key_seq)
+        try:
+            mw.addonManager.writeConfig(self.addon_module_name, updated)
+        except Exception:
+            logger.exception("Could not save the Snooze shortcut.")
+            return False
+        self.config = updated
+        if mw.state == "review":
             try:
-                mw.addonManager.writeConfig(self.addon_module_name, dict(self.config))
+                shortcuts = list(mw.reviewer._shortcutKeys())
+                mw.clearStateShortcuts()
+                mw.setStateShortcuts(shortcuts)
             except Exception:
-                pass
-        if mw and mw.state == "review" and hasattr(mw, "setStateShortcuts"):
-            try:
-                mw.setStateShortcuts(mw.reviewer._shortcutKeys())
-            except Exception:
-                pass
-
-    def _current_policy_for_card(self, card: Any) -> tuple[PresetPolicy, int, int]:
-        policy, ver = self.get_global_policy()
-        preset_id = get_effective_preset_id(mw.col, card) if (mw and mw.col) else GLOBAL_POLICY_ID
-        return policy, ver, preset_id
+                logger.exception("Could not rebuild the reviewer shortcuts.")
+                return False
+        return True
 
     def on_show_question(self, card: Any) -> None:
         self._presentation_uuid = str(uuid.uuid4())
         self._presentation_card_id = int(card.id)
-        self._presentation_side = "question"
         self._presentation_action_locked = False
 
-        if not self.store or not mw or not mw.col:
+        if not self._can_manage_queue():
+            self._clear_front_layout()
             return
-        self._ensure_session()
-
-        active_cycle = self.store.get_active_cycle(int(card.id))
+        try:
+            self._ensure_session()
+            active_cycle = self.store.get_active_cycle(int(card.id))
+            if active_cycle is not None and active_cycle.resumption_ts is None:
+                self.store.mark_resumption(active_cycle.cycle_uuid)
+        except Exception:
+            self._clear_front_layout()
+            logger.exception("Could not initialize the Snooze presentation.")
+            return
         if active_cycle is not None:
-            self.store.mark_resumption(active_cycle.cycle_uuid)
             if self._return_banner:
                 self._return_banner.show_for_cycle(active_cycle, in_resolve_pass=self._resolve_card_ids is not None)
         elif self._return_banner:
             self._return_banner.setVisible(False)
 
-        policy, _ver, _preset_id = self._current_policy_for_card(card)
+        policy, _ver = self.get_global_policy()
         self._arm_next_expiry_wakeup()
         self._update_front_snooze_button(card, policy, active_cycle)
 
@@ -399,80 +494,95 @@ class SnoozeController:
             trigger_type="manual",
             in_resolve_pass=self._resolve_card_ids is not None,
         )
-        if not elig.allowed:
-            mw.reviewer.bottom.web.eval(
-                "(function(){ var b = document.getElementById('drs-snooze-btn'); if (b) b.remove(); "
-                "var ans = document.getElementById('ansbut'); if (ans) { ans.style.minWidth = ''; "
-                "var st = ans.querySelector('.stattxt'); if (st) st.style.left = '50%'; "
-                "if (ans.parentElement) ans.parentElement.style.transform = ''; } })();"
-            )
-            return
-
-        shortcut = str(self.config.get("shortcut_manual_snooze", "w")).replace("'", "\\'")
+        command = json.dumps(f"{SNOOZE_PYCMD}:{self._presentation_uuid}")
+        title = json.dumps(f'Defer card ({self.config.get("shortcut_manual_snooze", "w")})')
+        enabled = json.dumps(elig.allowed)
         js = f"""
-        (function() {{
-            function injectSnoozeBtn() {{
-                var ans = document.getElementById('ansbut');
-                if (!ans || !ans.parentNode) return;
-                var old = document.getElementById('drs-snooze-btn');
-                if (old) old.remove();
+        (() => {{
+            const previous = window.drsFrontLayout;
+            if (previous) previous();
+            if (!{enabled}) return;
 
-                ans.style.minWidth = '';
-                ans.style.width = '';
-                var w = Math.max(Math.ceil(ans.getBoundingClientRect().width), 112);
-                ans.style.minWidth = w + 'px';
-                ans.style.boxSizing = 'border-box';
-
-                var btn = document.createElement('button');
-                btn.id = 'drs-snooze-btn';
-                btn.type = 'button';
-                btn.textContent = 'Snooze';
-                btn.title = 'Defer card without revealing ({shortcut})';
-                btn.style.minWidth = w + 'px';
-                btn.style.boxSizing = 'border-box';
-                btn.style.marginRight = '10px';
-                btn.onclick = function() {{ pycmd('{SNOOZE_PYCMD}'); }};
-                ans.parentNode.insertBefore(btn, ans);
-
-                // Center the [Snooze] [Show Answer] pair at 50% of viewport width
-                var container = ans.parentElement;
-                if (container) {{
-                    container.style.transform = '';
-                    var sr = btn.getBoundingClientRect();
-                    var ar = ans.getBoundingClientRect();
-                    var pairMid = (sr.left + ar.right) / 2.0;
-                    var dx = Math.round((window.innerWidth / 2.0) - pairMid);
-                    if (dx !== 0) {{
-                        container.style.transform = 'translateX(' + dx + 'px)';
-                    }}
-                    // Center remaining counts (.stattxt inside #ansbut) over the pair midpoint
-                    var stat = ans.querySelector('.stattxt');
-                    if (stat) {{
-                        var sr2 = btn.getBoundingClientRect();
-                        var ar2 = ans.getBoundingClientRect();
-                        var pm2 = (sr2.left + ar2.right) / 2.0;
-                        var am2 = (ar2.left + ar2.right) / 2.0;
-                        stat.style.left = 'calc(50% + ' + Math.round(pm2 - am2) + 'px)';
-                    }}
+            let answer, button, group, counts, saved;
+            function restore() {{
+                if (!answer) return;
+                Object.assign(answer.style, saved.answer);
+                if (counts) counts.style.left = saved.left;
+                if (group.contains(answer) && group.parentElement) group.replaceWith(answer);
+                group.remove();
+                answer = undefined;
+            }}
+            function render() {{
+                const current = document.getElementById('ansbut');
+                if (current !== answer) {{
+                    restore();
+                    if (!current || !current.parentElement) return;
+                    answer = current;
+                    counts = answer.querySelector('.stattxt');
+                    saved = {{
+                        answer: {{
+                            width: answer.style.width,
+                            minWidth: answer.style.minWidth,
+                            boxSizing: answer.style.boxSizing,
+                        }},
+                        left: counts && counts.style.left,
+                    }};
+                    button = document.createElement('button');
+                    button.id = 'drs-snooze-btn';
+                    button.type = 'button';
+                    button.textContent = 'Snooze';
+                    button.title = {title};
+                    button.onclick = () => pycmd({command});
+                    button.style.boxSizing = 'border-box';
+                    group = document.createElement('span');
+                    group.style.cssText = 'display:inline-flex;gap:10px;position:relative;white-space:nowrap';
+                    answer.before(group);
+                    group.append(button, answer);
+                }}
+                if (!answer) return;
+                answer.style.width = saved.answer.width;
+                answer.style.minWidth = saved.answer.minWidth;
+                const width = Math.max(112, Math.ceil(answer.getBoundingClientRect().width));
+                answer.style.boxSizing = 'border-box';
+                answer.style.width = button.style.width = width + 'px';
+                group.style.left = '0';
+                const rect = group.getBoundingClientRect();
+                group.style.left = (window.innerWidth / 2 - (rect.left + rect.right) / 2) + 'px';
+                if (counts) {{
+                    const a = answer.getBoundingClientRect();
+                    const b = button.getBoundingClientRect();
+                    counts.style.left = (50 + 50 * (b.left - a.left) / (a.width || 1)) + '%';
                 }}
             }}
-            injectSnoozeBtn();
-            requestAnimationFrame(injectSnoozeBtn);
-            setTimeout(injectSnoozeBtn, 40);
+            // Anki rebuilds the bottom bar on question/answer transitions.
+            const observer = new MutationObserver(render);
+            observer.observe(document.body, {{childList: true, subtree: true}});
+            window.addEventListener('resize', render);
+            window.drsFrontLayout = () => {{
+                observer.disconnect();
+                window.removeEventListener('resize', render);
+                restore();
+                delete window.drsFrontLayout;
+            }};
+            render();
         }})();
         """
         mw.reviewer.bottom.web.eval(js)
 
+    def _clear_front_layout(self) -> None:
+        if mw and hasattr(mw, "reviewer"):
+            mw.reviewer.bottom.web.eval("if (window.drsFrontLayout) window.drsFrontLayout();")
+
+    def on_show_answer(self, _card: Any) -> None:
+        self._clear_front_layout()
+
     def refresh_current_front(self) -> None:
         """Re-evaluate front button immediately after policy changes in the Tools dialog."""
-        if mw and mw.state == "review" and hasattr(mw, "reviewer"):
+        if self._can_manage_queue() and mw.state == "review":
             card = getattr(mw.reviewer, "card", None)
             if card is not None and getattr(mw.reviewer, "state", "") == "question":
-                self.on_show_question(card)
-
-    def on_show_answer(self, card: Any) -> None:
-        self._presentation_side = "answer"
-        # Keep return banner visible through answer reveal until graded/cancelled/exit
+                policy, _ = self.get_global_policy()
+                self._update_front_snooze_button(card, policy, self.store.get_active_cycle(int(card.id)))
 
     def on_will_init_answer_buttons(self, buttons: tuple[tuple[int, str], ...], reviewer: Any, card: Any) -> tuple[tuple[int, str], ...]:
         if not self.store:
@@ -494,11 +604,16 @@ class SnoozeController:
             tooltip("Snoozed return is restricted to Again or Hard.")
             return (False, ease)
         # Write pending_grade marker before native answer executes
-        self.store.create_pending_grade(
-            cycle_uuid=active_cycle.cycle_uuid,
-            baseline_revlog_id=active_cycle.baseline_revlog_id,
-            expected_grade=ease,
-        )
+        try:
+            self.store.create_pending_grade(
+                cycle_uuid=active_cycle.cycle_uuid,
+                baseline_revlog_id=active_cycle.baseline_revlog_id,
+                expected_grade=ease,
+            )
+        except Exception:
+            logger.exception("Could not record pending Snooze grade.")
+            tooltip("Could not record Snooze diagnostics. Try the grade again.")
+            return (False, ease)
         return ease_tuple
 
     def on_did_answer_card(self, reviewer: Any, card: Any, ease: int) -> None:
@@ -507,6 +622,9 @@ class SnoozeController:
         if not self.store or not mw or not mw.col:
             return
         cid = int(card.id)
+        self._clear_undo_target()
+        if self._return_once_card_id == cid:
+            self._return_once_card_id = None
         active_cycle = self.store.get_active_cycle(cid)
         if active_cycle is not None:
             baseline_rid = active_cycle.baseline_revlog_id or 0
@@ -516,17 +634,20 @@ class SnoozeController:
                 baseline_rid,
             )
             revlog_id = int(row[0]) if row else None
-            self.store.complete_pending_grade(
-                cycle_uuid=active_cycle.cycle_uuid,
-                final_grade=int(ease),
-                revlog_id=revlog_id,
-                session_uuid=self.session_uuid,
-            )
+            try:
+                self.store.complete_pending_grade(
+                    cycle_uuid=active_cycle.cycle_uuid,
+                    final_grade=int(ease),
+                    revlog_id=revlog_id,
+                    session_uuid=self.session_uuid,
+                )
+            except Exception:
+                # Native answer succeeded; preserve the marker for reconciliation.
+                logger.exception("Could not finalize the Snooze grade receipt.")
         if self._resolve_card_ids is not None:
             self._resolve_card_ids.discard(cid)
             if not self._resolve_card_ids:
                 self._resolve_card_ids = None
-                self._resolve_scope_deck_id = None
                 tooltip("All snoozed cards in this pass resolved.")
 
     def on_reviewer_will_end(self) -> None:
@@ -540,8 +661,16 @@ class SnoozeController:
                     reason=f"remaining={len(self._resolve_card_ids)}",
                 )
             self._resolve_card_ids = None
-            self._resolve_scope_deck_id = None
-        self._end_current_session("normal")
+        self._presentation_uuid = None
+        self._presentation_card_id = None
+        self._return_once_card_id = None
+        self._clear_front_layout()
+        self.sync_local_queue_parking()
+        try:
+            self._end_current_session("normal")
+        except Exception:
+            self.session_uuid = None
+            logger.exception("Could not finalize the Snooze session.")
 
     # --- Deck Overview ("Review Snoozed Cards Now") Prompt ---
 
@@ -559,6 +688,8 @@ class SnoozeController:
 
     def _inject_overview_snooze_prompt(self) -> None:
         if not mw or not mw.col or not hasattr(mw, "overview") or not hasattr(mw.overview, "web"):
+            return
+        if mw.state != "overview" or self._syncing or self._closing:
             return
         deck_id = int(mw.col.decks.selected())
         count = self._active_snoozed_count_for_deck(deck_id)
@@ -598,7 +729,6 @@ class SnoozeController:
                 document.body.appendChild(box);
             }}
             renderSnoozePrompt();
-            setTimeout(renderSnoozePrompt, 40);
         }})();
         """
         mw.overview.web.eval(js)
@@ -606,16 +736,21 @@ class SnoozeController:
     def on_overview_did_refresh(self, overview: Any) -> None:
         self._inject_overview_snooze_prompt()
 
-    def on_webview_will_set_content(self, web_content: Any, context: Any) -> None:
-        if mw and hasattr(mw, "overview") and context is mw.overview:
-            QTimer.singleShot(50, self._inject_overview_snooze_prompt)
+    def _on_overview_loaded(self, ok: bool) -> None:
+        if ok:
+            self._inject_overview_snooze_prompt()
 
     def on_js_message(self, handled: tuple[bool, Any], message: str, context: Any) -> tuple[bool, Any]:
-        if message == SNOOZE_PYCMD:
-            self.trigger_snooze("manual")
+        if handled[0]:
+            return handled
+        if message.startswith(f"{SNOOZE_PYCMD}:"):
+            if (getattr(context, "reviewer", None) is mw.reviewer
+                    and message == f"{SNOOZE_PYCMD}:{self._presentation_uuid}"):
+                self.trigger_snooze()
             return (True, None)
         if message == RESOLVE_NOW_PYCMD:
-            self.start_resolve_now_pass()
+            if mw.state == "overview" and context is mw.overview:
+                self.start_resolve_now_pass()
             return (True, None)
         return handled
 
@@ -626,10 +761,10 @@ class SnoozeController:
             return
         key = str(self.config.get("shortcut_manual_snooze", "w")).strip()
         if key:
-            state_shortcuts.append((key, lambda: self.trigger_snooze("manual")))
+            state_shortcuts.append((key, self.trigger_snooze))
 
     def _arm_next_expiry_wakeup(self) -> None:
-        if not self.store or not self._expiry_qt_timer:
+        if not self._can_manage_queue() or not self._expiry_qt_timer:
             return
         nxt = next_expiry_ms(self.store.list_active_cycles(), now_utc_ms())
         if nxt is None:
@@ -639,10 +774,16 @@ class SnoozeController:
         self._expiry_qt_timer.start(delay_ms)
 
     def _on_snooze_expiry_wakeup(self) -> None:
-        self.sync_local_queue_parking()
+        if not self._can_manage_queue():
+            return
+        if mw.state == "review" and mw.reviewer.state in ("answer", "transition"):
+            self._expiry_qt_timer.start(500)
+            return
+        if not self.sync_local_queue_parking():
+            self._expiry_qt_timer.start(1000)
+            return
         self._arm_next_expiry_wakeup()
-        # Only auto-refresh if user is currently on the congrats/empty screen inside review
-        if mw and mw.state == "overview" and self.store:
+        if mw.state == "overview":
             mw.overview.refresh()
 
     # --- Core Commands: Manual Snooze, Undo, Resolve Now ---
@@ -652,7 +793,7 @@ class SnoozeController:
             return False
         if self._presentation_action_locked:
             return False
-        if not self.store or not mw or not mw.col or not hasattr(mw, "reviewer"):
+        if not self._can_manage_queue():
             return False
         if mw.state != "review" or getattr(mw.reviewer, "state", "") != "question":
             return False
@@ -660,41 +801,41 @@ class SnoozeController:
         if card is None or int(card.id) != self._presentation_card_id:
             return False
 
-        policy, policy_ver, preset_id = self._current_policy_for_card(card)
-        active_cycle = self.store.get_active_cycle(int(card.id))
-        elig = check_snooze_eligibility(
-            policy=policy,
-            active_cycle=active_cycle,
-            card_type=int(card.type),
-            card_queue=int(card.queue),
-            is_filtered=int(getattr(card, "odid", 0)) != 0,
-            trigger_type="manual",
-            in_resolve_pass=self._resolve_card_ids is not None,
-        )
-        if not elig.allowed:
-            tooltip(f"Cannot snooze: {elig.reason}")
-            return False
-
-        self._presentation_action_locked = True
-        now_ms = now_utc_ms()
-        resume_ms = now_ms + (policy.deferral_delay_secs * 1000)
-        session_uuid = self._ensure_session() or ""
-
-        cid = int(card.id)
-        recent = mw.col.db.all(
-            "SELECT id, ease, ivl FROM revlog WHERE cid = ? AND type IN (0, 1, 2, 3) ORDER BY id DESC LIMIT 10",
-            cid,
-        )
-        baseline_rid = int(recent[0][0]) if recent else None
-        history_hash = compute_history_hash([(int(r[0]), int(r[1]), int(r[2])) for r in recent])
-        card_hash = compute_card_hash(int(card.type), int(card.queue), int(card.did), int(card.odid), int(card.reps), int(card.due))
-
-        eff_did = int(card.odid) if int(getattr(card, "odid", 0)) != 0 else int(card.did)
-        deck_cfg = mw.col.decks.config_dict_for_deck_id(eff_did)
-        bury_policy = extract_bury_policy_from_deck_config(deck_cfg)
-
         try:
-            cycle_uuid, _event_id = self.store.record_snooze(
+            policy, policy_ver = self.get_global_policy()
+            active_cycle = self.store.get_active_cycle(int(card.id))
+            elig = check_snooze_eligibility(
+                policy=policy,
+                active_cycle=active_cycle,
+                card_type=int(card.type),
+                card_queue=int(card.queue),
+                is_filtered=int(getattr(card, "odid", 0)) != 0,
+                trigger_type="manual",
+                in_resolve_pass=self._resolve_card_ids is not None,
+            )
+            if not elig.allowed:
+                tooltip(f"Cannot snooze: {elig.reason}")
+                return False
+
+            now_ms = now_utc_ms()
+            resume_ms = now_ms + (policy.deferral_delay_secs * 1000)
+            session_uuid = self._ensure_session() or ""
+
+            cid = int(card.id)
+            recent = mw.col.db.all(
+                "SELECT id, ease, ivl FROM revlog WHERE cid = ? AND type IN (0, 1, 2, 3) ORDER BY id DESC LIMIT 10",
+                cid,
+            )
+            baseline_rid = int(recent[0][0]) if recent else None
+            history_hash = compute_history_hash([(int(r[0]), int(r[1]), int(r[2])) for r in recent])
+            card_hash = compute_card_hash(int(card.type), int(card.queue), int(card.did), int(card.odid), int(card.reps), int(card.due))
+
+            deck_cfg = mw.col.decks.config_dict_for_deck_id(int(card.did))
+            preset_id = int(deck_cfg.get("id", 1)) if isinstance(deck_cfg, dict) else 1
+            bury_policy = extract_bury_policy_from_deck_config(deck_cfg)
+
+            self._presentation_action_locked = True
+            cycle_uuid, event_id = self.store.record_snooze(
                 session_uuid=session_uuid,
                 presentation_uuid=self._presentation_uuid or str(uuid.uuid4()),
                 card_id=cid,
@@ -726,17 +867,35 @@ class SnoozeController:
             tooltip(f"Snooze failed (card kept on screen): {exc}")
             return False
 
-        self._last_snoozed_cycle_uuid = cycle_uuid
-        self._last_snoozed_card_id = cid
         try:
-            self._last_snoozed_col_mod = int(mw.col.mod)
+            parking = QueueParking(self.store, mw.col.db)
+            if not parking.park(cid, int(card.queue), (
+                int(card.nid), int(card.did), int(card.odid), int(card.type), int(card.reps), int(card.due),
+            )):
+                raise RuntimeError("The collection card changed before it could be parked.")
         except Exception:
-            self._last_snoozed_col_mod = None
-        if self._resolve_card_ids is not None:
-            self._resolve_card_ids.discard(cid)
+            logger.exception("Could not park the snoozed card.")
+            try:
+                if self._release_card(cid):
+                    self.store.undo_latest_snooze(cycle_uuid, expected_event_id=event_id)
+                else:
+                    self._recovery_failed = True
+            except Exception:
+                self._recovery_failed = True
+                logger.exception("Could not roll back the unsuccessful Snooze.")
+            self._presentation_action_locked = False
+            tooltip("Could not park the card. Review stayed on this question.")
+            return False
 
-        # Locally park card in SQLite (without touching usn/mod/due/revlog) so Rust V3 advances cleanly
-        self._park_card_in_db(cid)
+        self._return_once_card_id = None
+        try:
+            self._undo_target = (
+                cycle_uuid, event_id, cid, int(mw.col.decks.selected()), int(mw.col.mod),
+            )
+        except Exception:
+            self._undo_target = None
+            logger.exception("Could not establish native Undo context for Snooze.")
+        mw.update_undo_actions()
 
         mins = policy.deferral_delay_secs // 60
         label = f"{mins}m" if policy.deferral_delay_secs >= 60 else f"{policy.deferral_delay_secs}s"
@@ -747,31 +906,69 @@ class SnoozeController:
         return True
 
     def undo_latest_snooze(self) -> bool:
-        if not self.store or not self._last_snoozed_cycle_uuid:
+        if not self._can_manage_queue() or self._undo_target is None:
             tooltip("No recent snooze to undo.")
             return False
-        cycle_uuid = self._last_snoozed_cycle_uuid
-        cid = self._last_snoozed_card_id
-        active = self.store.get_active_cycle(cid) if cid is not None else None
-        orig_queue = active.card_queue_at_snooze if active is not None else None
-        ok = self.store.undo_latest_snooze(cycle_uuid, session_uuid=self.session_uuid)
-        if not ok:
-            tooltip("Snooze already undone or closed.")
+        cycle_uuid, event_id, cid, deck_id, _ = self._undo_target
+        if mw.state == "review" and mw.reviewer.state == "transition":
             return False
-        if cid is not None and orig_queue is not None and self.store.get_active_cycle(cid) is None:
-            self._unpark_card_in_db(cid, orig_queue)
-        self._last_snoozed_cycle_uuid = None
-        self._last_snoozed_col_mod = None
-        tooltip("Snooze undone.")
-        if mw and mw.state == "review":
-            mw.reviewer.nextCard()
-        elif mw and mw.state == "overview":
-            mw.overview.refresh()
+        try:
+            if not self._release_card(cid):
+                raise RuntimeError(f"Could not restore parked card {cid}")
+            if not self.store.undo_latest_snooze(cycle_uuid, expected_event_id=event_id):
+                self._clear_undo_target()
+                self.sync_local_queue_parking()
+                tooltip("The latest snooze has already changed.")
+                return False
+        except Exception:
+            logger.exception("Could not undo Snooze.")
+            tooltip("Could not undo Snooze. Try again.")
+            return False
+        self._clear_undo_target()
+        self._return_once_card_id = cid
+        self._arm_next_expiry_wakeup()
+        if int(mw.col.decks.selected()) == deck_id:
+            if mw.state == "review":
+                mw.reviewer.nextCard()
+            elif mw.state in ("overview", "deckBrowser"):
+                mw.moveToState("review")
+        card = mw.reviewer.card if mw.state == "review" else None
+        if card is not None and int(card.id) == cid:
+            tooltip("Snooze undone.")
+        else:
+            tooltip("Snooze undone. The card will return in Anki's queue order.")
         return True
+
+    def cancel_snooze(self, cycle_uuid: str) -> bool:
+        if not self._can_manage_queue():
+            return False
+        try:
+            cycle = self.store.get_active_cycle_by_uuid(cycle_uuid)
+            if cycle is None:
+                return False
+            if not self._release_card(cycle.card_id):
+                raise RuntimeError(f"Could not restore parked card {cycle.card_id}")
+            cancelled = self.store.cancel_cycle(cycle_uuid, session_uuid=self.session_uuid)
+        except Exception:
+            logger.exception("Could not cancel Snooze.")
+            tooltip("Could not cancel Snooze. Try again.")
+            return False
+        if self._undo_target is not None and self._undo_target[0] == cycle_uuid:
+            self._clear_undo_target()
+        if self._resolve_card_ids is not None:
+            self._resolve_card_ids.discard(cycle.card_id)
+            if not self._resolve_card_ids:
+                self._resolve_card_ids = None
+        self._arm_next_expiry_wakeup()
+        if mw.state == "overview":
+            self._inject_overview_snooze_prompt()
+        return cancelled
 
     def start_resolve_now_pass(self, deck_id: int | None = None) -> int:
         """Start a session-scoped Resolve Snoozed Cards Now pass for active snoozes in deck scope."""
-        if not self.store or not mw or not mw.col:
+        if not self._can_manage_queue() or mw.state not in ("overview", "review"):
+            return 0
+        if mw.state == "review" and mw.reviewer.state == "transition":
             return 0
         target_did = int(deck_id) if deck_id is not None else int(mw.col.decks.selected())
         allowed_dids = {target_did}
@@ -788,16 +985,27 @@ class SnoozeController:
             return 0
 
         self._resolve_card_ids = scoped_ids
-        self._resolve_scope_deck_id = target_did
-        self.sync_local_queue_parking()
-        self.store.log_lifecycle(
-            "resolve_pass_started",
-            session_uuid=self.session_uuid,
-            reason=f"deck={target_did},count={len(scoped_ids)}",
-        )
-        mw.col.decks.select(target_did)
+        if not self.sync_local_queue_parking():
+            self._resolve_card_ids = None
+            tooltip("Could not restore the snoozed cards for review.")
+            return 0
+        try:
+            self.store.log_lifecycle(
+                "resolve_pass_started",
+                session_uuid=self.session_uuid,
+                reason=f"deck={target_did},count={len(scoped_ids)}",
+            )
+            if target_did != int(mw.col.decks.selected()):
+                mw.col.decks.select(target_did)
+        except Exception:
+            logger.exception("Could not start Resolve Now.")
+            self._resolve_card_ids = None
+            self.sync_local_queue_parking()
+            tooltip("Could not start Resolve Now. Try again.")
+            return 0
+        self._clear_undo_target()
         if mw.state != "review":
             mw.moveToState("review")
         else:
             mw.reviewer.nextCard()
-        return len(scoped_ids)
+        return len(scoped_ids) if self._resolve_card_ids is not None else 0
