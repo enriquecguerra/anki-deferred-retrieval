@@ -9,11 +9,7 @@ from typing import Any
 from anki.utils import version_with_build
 from aqt import gui_hooks, mw
 from aqt.qt import (
-    QFrame,
-    QHBoxLayout,
-    QLabel,
     QTimer,
-    QWidget,
 )
 from aqt.utils import tooltip
 
@@ -34,33 +30,6 @@ logger = logging.getLogger("deferred_retrieval_snooze")
 SNOOZE_PYCMD = "deferred_retrieval_snooze:defer"
 RESOLVE_NOW_PYCMD = "deferred_retrieval_snooze:resolve_now"
 GLOBAL_POLICY_ID = 0
-
-
-class SnoozeReturnBanner(QFrame):
-    """Non-blocking banner shown on returning snoozed cards through answer reveal."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setVisible(False)
-        self.setStyleSheet(
-            "QFrame { background-color: rgba(120, 220, 232, 34); "
-            "border: 1px solid rgba(120, 220, 232, 120); border-radius: 6px; padding: 3px 8px; }"
-            "QLabel { border: none; background: transparent; font-size: 12px; }"
-        )
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 3, 8, 3)
-        self.label = QLabel("")
-        layout.addWidget(self.label)
-        layout.addStretch(1)
-
-    def show_for_cycle(self, cycle: ActiveCycle, in_resolve_pass: bool = False) -> None:
-        parts = [f"Snoozed earlier (×{cycle.snooze_count})"]
-        if cycle.restrict_grades:
-            parts.append("Again / Hard only")
-        if in_resolve_pass:
-            parts.append("Resolve Now pass")
-        self.label.setText(" · ".join(parts))
-        self.setVisible(True)
 
 
 class SnoozeController:
@@ -85,9 +54,8 @@ class SnoozeController:
         self._resolve_card_ids: set[int] | None = None
         self._spotlight_card_ids: set[int] = set()
 
-        # Expiry timer & banner
+        # Expiry timer
         self._expiry_qt_timer: QTimer | None = None
-        self._return_banner: SnoozeReturnBanner | None = None
 
         self._syncing = False
         self._temporarily_closed = False
@@ -152,10 +120,11 @@ class SnoozeController:
             mw.onUndo = self._wrap_undo(original_alias)
 
     def _wrap_undo(self, original: Any) -> Any:
-        def undo(*args: Any, **kwargs: Any) -> Any:
+        def undo(*_args: Any, **_kwargs: Any) -> Any:
             if self._try_intercept_native_undo():
                 return None
-            return original(*args, **kwargs)
+            # QAction.triggered emits a bool `checked`; AnkiQt.undo() takes no extra args.
+            return original()
         return undo
 
     def _on_undo_state_change(self, _info: Any) -> None:
@@ -278,8 +247,6 @@ class SnoozeController:
         self._clear_front_layout()
         if self._expiry_qt_timer is not None:
             self._expiry_qt_timer.stop()
-        if self._return_banner is not None:
-            self._return_banner.hide()
 
     def unpark_all_snoozed_cards(self) -> bool:
         if self.store is None:
@@ -484,13 +451,22 @@ class SnoozeController:
                 self._spotlight_card_ids.update(parked)
                 result = original(*args, **kwargs)
                 card = reviewer.card
-                # If a sibling of a target sorted ahead of it, park just that sibling too.
-                if card is not None and int(card.id) not in targets and int(getattr(card, "nid", -1)) in exclude_nids:
+                # If siblings of targets sorted ahead of them, park those competing siblings too.
+                max_sib_parks = max(4, len(exclude_nids) * 4)
+                sib_parks = 0
+                while (
+                    card is not None
+                    and int(card.id) not in targets
+                    and int(getattr(card, "nid", -1)) in exclude_nids
+                    and sib_parks < max_sib_parks
+                ):
                     sib_id = int(card.id)
-                    if parking.park(sib_id, int(card.queue)):
-                        self._spotlight_card_ids.add(sib_id)
-                        result = original(*args, **kwargs)
-                        card = reviewer.card
+                    if not parking.park(sib_id, int(card.queue)):
+                        break
+                    self._spotlight_card_ids.add(sib_id)
+                    sib_parks += 1
+                    result = original(*args, **kwargs)
+                    card = reviewer.card
                 if card is not None and int(card.id) in targets:
                     return result
             except Exception:
@@ -510,12 +486,8 @@ class SnoozeController:
     # --- UI Widgets Setup ---
 
     def _ensure_ui_widgets(self) -> None:
-        if not mw or not hasattr(mw, "mainLayout"):
+        if not mw:
             return
-        if self._return_banner is None:
-            self._return_banner = SnoozeReturnBanner(mw)
-            mw.mainLayout.insertWidget(0, self._return_banner)
-
         if self._expiry_qt_timer is None:
             self._expiry_qt_timer = QTimer(mw)
             self._expiry_qt_timer.setSingleShot(True)
@@ -584,10 +556,7 @@ class SnoozeController:
             logger.exception("Could not initialize the Snooze presentation.")
             return
         if active_cycle is not None:
-            if self._return_banner:
-                self._return_banner.show_for_cycle(active_cycle, in_resolve_pass=self._resolve_card_ids is not None)
-        elif self._return_banner:
-            self._return_banner.setVisible(False)
+            tooltip(f"Snoozed earlier ×{active_cycle.snooze_count}")
 
         policy, _ver = self.get_global_policy()
         self._arm_next_expiry_wakeup()
@@ -764,8 +733,6 @@ class SnoozeController:
         self._release_spotlight()
 
     def on_reviewer_will_end(self) -> None:
-        if self._return_banner:
-            self._return_banner.setVisible(False)
         if self._resolve_card_ids is not None:
             if self.store:
                 self.store.log_lifecycle(
