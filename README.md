@@ -35,11 +35,8 @@ Blank on a card? Press **W** or click **Snooze** before revealing the answer. Ke
 
 In Anki Desktop, open **Tools → Add-ons → Get Add-ons** and enter `1509932418`. You can also download `Deferred_Retrieval_Snooze.ankiaddon` from GitHub and use **Install from file**. [AnkiWeb listing](https://ankiweb.net/shared/info/1509932418) · [GitHub releases](https://github.com/enriquecguerra/Anki-Deferred-Retrieval/releases)
 
-## Contributors
-
-- [Henry (@enriquecguerra)](https://github.com/enriquecguerra) created and maintains the add-on.
-- OpenAI Codex assisted with code review, documentation, and release preparation.
-
 ## License
 
 GNU Affero General Public License v3.0. [License text](LICENSE)
+
+> This project was created by Enrique C. Guerra with the assistance of agentic AI.
