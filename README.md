@@ -31,6 +31,10 @@ Blank on a card? Press **W** or click **Snooze** before revealing the answer. Ke
 - Unburied cards return in Anki's normal queue order.
 - Filtered decks and Custom Study sessions are excluded from Snooze.
 
+## Roadmap
+
+- **Week of November 30, 2026.** Polish session-wide Auto-Snooze, verify the 10-second timer and session reset, and publish the update on GitHub and AnkiWeb.
+
 ## Installation
 
 In Anki Desktop, open **Tools → Add-ons → Get Add-ons** and enter `1509932418`. You can also download `Deferred_Retrieval_Snooze.ankiaddon` from GitHub and use **Install from file**. [AnkiWeb listing](https://ankiweb.net/shared/info/1509932418) · [GitHub releases](https://github.com/enriquecguerra/Anki-Deferred-Retrieval/releases)
