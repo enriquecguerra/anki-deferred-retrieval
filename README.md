@@ -12,6 +12,12 @@ Blank on a card? Press **W** or click **Snooze** before revealing the answer. Ke
 
 ---
 
+## Screenshots
+
+![Snooze beside Show Answer in the Anki reviewer](docs/screenshots/snooze-reviewer.png)
+
+![Deferral duration, card eligibility, and shortcuts](docs/screenshots/snooze-settings.png)
+
 ## Features
 - **One-key Snooze (`W` or front-side `Snooze` button):** Sits cleanly to the left of `Show Answer` on the question side.
 - **Native Bury & Selective Timer Unbury**
